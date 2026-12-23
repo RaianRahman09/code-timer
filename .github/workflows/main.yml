@@ -1,0 +1,449 @@
+# Times 216,000 short pieces of machine code on the different CPUs of GitHub's free machines.
+# How to use: in a public repository, open "Actions", choose "set up a workflow yourself", paste this whole file over the example, press "Commit changes".
+# Then open "Actions" again, choose "time code pieces" on the left, press "Run workflow". After 20 to 40 minutes the finished run shows a file named "cpu_timings" at the bottom.
+# The code pieces come from the public BHive collection, in the copy published with uiCA (github.com/andreas-abel/uiCA-eval).
+name: time code pieces
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: write the programs
+        run: |
+          mkdir -p kit
+          cat > kit/timer.c <<'END_OF_FILE'
+          // Times short pieces of x86-64 machine code on the CPU this program runs on. No special counters needed.
+          // Idea: run the piece u and 2u times in a row; the difference divided by u is the cost of one round.
+          // Clock ticks are turned into real CPU cycles with a chain of 1-cycle additions that is timed next to every sample.
+          // Noise only makes code slower, so the fastest of many samples is used.
+          // Quiet check: a row of empty instructions (nop) is timed next to every sample. If even its fastest run is slower than this CPU can do, another user shares the core, and the result is dropped.
+          // The best possible speed of the empty row is given as an argument ("timer 6.00" = 6 per cycle); time_cpu.py finds it by starting this program many times.
+          // Coarse clocks: on some AMD CPUs the clock moves in steps of about 35 ticks. The size of the step is measured first, and every sample is made long enough for it.
+          // Decoded code: CPUs keep already decoded instructions in a small store, and code that is not in it runs slower. So each version of a piece is run many times in a row, and the fastest runs then come from that store, as in a real loop.
+          // Memory: every address the piece touches is mapped to one of four 4 KB pages, so all data stays in the first cache (idea from BHive, Chen et al. 2019).
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <signal.h>
+          #include <setjmp.h>
+          #include <errno.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          #include <math.h>
+          #include <x86intrin.h>
+          #define CODE (1 << 18)
+          #define TRY 24           // rounds tried at most
+          typedef void (*fn)(void);
+          static uint8_t *data; static uint8_t *buf[6]; static int fd, faults, npages; static uint64_t pages[60000]; static sigjmp_buf out; static volatile int running; static int avx;
+          static uint32_t V(int i) { return 0x10000000u + i * 0x01000000u + i * 0x100u; }     // each register points to its own place
+          static uint8_t *shared; static void refill(void) { uint64_t *p = (uint64_t *)shared; for (int i = 0; i < 2048; i++) p[i] = 0x24000A40u; }
+
+          static void on_fault(int sig, siginfo_t *si, void *ctx) {
+              if (!running) _exit(3);
+              if (sig != SIGSEGV) siglongjmp(out, sig == SIGFPE ? 2 : sig == SIGILL ? 3 : 4);
+              uint64_t a = (uint64_t)si->si_addr & ~4095ull; if (si->si_code == SI_KERNEL || a < 65536 || a >= (1ull << 47) - 4096) siglongjmp(out, 5);
+              if (a + 4096 > (uint64_t)data && a < (uint64_t)data + 4096 + 6 * CODE) siglongjmp(out, 6);
+              if (++faults > 400 || npages >= 60000) siglongjmp(out, 7);
+              void *m = mmap((void *)a, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, (a >> 24 & 3) << 12);
+              if (m != (void *)a) { if (m != MAP_FAILED) munmap(m, 4096); else if (errno == EEXIST) siglongjmp(out, 8);
+                  if (a >= 0x500000000000ull || mmap((void *)a, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (a >> 24 & 3) << 12) != (void *)a) siglongjmp(out, 8); }      // some cloud systems do not know NOREPLACE
+              pages[npages++] = a;
+          }
+          static uint8_t *rip(uint8_t *p, const uint8_t *op, int n, int slot, int after) { memcpy(p, op, n); int32_t d = (int32_t)((data + slot) - (p + n + 4 + after)); memcpy(p + n, &d, 4); return p + n + 4; }
+          #define B(...) do { uint8_t t_[] = {__VA_ARGS__}; memcpy(p, t_, sizeof t_); p += sizeof t_; } while (0)
+          #ifndef U0
+          #define U0 500           // instructions in the short version of a piece (the long version has twice as many)
+          #define R0 24            // repeats inside one sample, at least
+          #define ROW 8            // samples of one version in a row
+          #endif
+          static fn build(int k, const uint8_t *code, int len, int u, int reps) {      // u copies of the piece, reps times in one sample; slots in the data page: 0 stack pointer, 8 counter, 16 start, 24 end, 64 vector value
+              uint8_t *p = buf[k]; uint32_t r = reps; B(0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57);
+              p = rip(p, (uint8_t[]){0x48, 0x89, 0x25}, 3, 0, 0); p = rip(p, (uint8_t[]){0xC7, 0x05}, 2, 8, 4); memcpy(p, &r, 4); p += 4;
+              B(0x0F, 0xAE, 0xE8, 0x0F, 0x31); p = rip(p, (uint8_t[]){0x89, 0x05}, 2, 16, 0); uint8_t *loop = p;
+              if (avx) B(0xC5, 0xF8, 0x77);
+              for (int i = 0; i < 16; i++) { if (i > 7) *p++ = 0x44; *p++ = 0x0F; *p++ = 0x28; *p++ = 0x05 | (i & 7) << 3; int32_t d = (int32_t)((data + 64) - (p + 4)); memcpy(p, &d, 4); p += 4; }
+              for (int i = 0; i < 16; i++) { if (i > 7) *p++ = 0x41; *p++ = 0xB8 | (i & 7); uint32_t v = V(i); memcpy(p, &v, 4); p += 4; }
+              B(0x31, 0xC0, 0xB8, 0, 0, 0, 0x10); /* flags set, rax = V(0) */ B(0x0F, 0xAE, 0xE8);
+              for (int i = 0; i < u; i++) { memcpy(p, code, len); p += len; }
+              B(0x0F, 0xAE, 0xE8); p = rip(p, (uint8_t[]){0xFF, 0x0D}, 2, 8, 0); B(0x0F, 0x85); int32_t d = (int32_t)(loop - (p + 4)); memcpy(p, &d, 4); p += 4;
+              B(0x0F, 0xAE, 0xE8, 0x0F, 0x31); p = rip(p, (uint8_t[]){0x89, 0x05}, 2, 24, 0); p = rip(p, (uint8_t[]){0x48, 0x8B, 0x25}, 3, 0, 0); if (avx) B(0xC5, 0xF8, 0x77);
+              B(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xFC, 0xC3); return (fn)buf[k];
+          }
+          static double fake;      // only for testing: pretends that the clock is coarse
+          static uint32_t rough(uint32_t x) { return fake > 0 ? (uint32_t)(floor(x / fake) * fake) : x; }
+          static double go(fn f) { f(); return (double)(uint32_t)(rough(*(uint32_t *)(data + 24)) - rough(*(uint32_t *)(data + 16))); }
+          static double clock_step(void) {      // size of one step of the clock in ticks
+              static uint8_t seen[401]; int n = 0, c = 0;
+              for (int i = 0; i < 100000; i++) { _mm_lfence(); uint32_t a = rough((uint32_t)__rdtsc()); _mm_lfence(); for (volatile int k = i % 97; k > 0; k--); _mm_lfence(); uint32_t d = rough((uint32_t)__rdtsc()) - a; if (d < 400) seen[d] = 1; }
+              for (int d = 100; d < 400; d++) if (seen[d]) { n++; if (!seen[d - 1]) c++; }
+              return n > 90 ? 300. / n : 300. / (c > 0 ? c : 1);
+          }
+
+          int main(int argc, char **argv) {     // stdin: lines "id n_instructions hex"; stdout: "id status cycles spread ticks_per_cycle" (status 0 good, 1 not quiet, others: the piece cannot run alone)
+              __builtin_cpu_init(); avx = __builtin_cpu_supports("avx"); static uint8_t alt[1 << 16]; stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt}; sigaltstack(&ss, 0);
+              struct sigaction sa = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER}; int sg[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP}; for (int i = 0; i < 5; i++) sigaction(sg[i], &sa, 0);
+              data = mmap(0, 4096 + 6 * CODE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (int k = 0; k < 6; k++) buf[k] = data + 4096 + k * CODE;
+              fd = memfd_create("page", 0); if (fd < 0 || ftruncate(fd, 16384)) { perror("memfd"); return 1; } shared = mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); refill();
+              uint32_t vec[4] = {0x3F800000, 0x3FF00000, 0x3F800000, 0x3FF00000};   // 1.0 as float and as double: values stay normal
+              memcpy(data + 64, vec, 16); _mm_setcsr(0x9FC0);
+              uint8_t add[] = {0x48, 0x01, 0xD8}, nop[] = {0x0F, 0x1F, 0x40, 0}; fn c1, c2, n1, n2; int Rc = 40, Rn = 16; if (getenv("FAKE_STEP")) fake = atof(getenv("FAKE_STEP")); double step = clock_step(), L = 200 * step;      // a sample difference must be at least 200 steps long
+              double m0[4]; for (int round = 0; round < 2; round++) {      // first round: short samples, to choose the number of repeats; second round: the real one
+                  mprotect(buf[0], 4 * CODE, PROT_READ | PROT_WRITE); c1 = build(0, add, 3, 100, Rc); c2 = build(1, add, 3, 200, Rc); n1 = build(2, nop, 4, 500, Rn); n2 = build(3, nop, 4, 1000, Rn); mprotect(buf[0], 4 * CODE, PROT_READ | PROT_EXEC);
+                  for (int k = 0; k < 4; k++) m0[k] = 1e18; for (int i = 0; i < (round ? 20 + 980 * 40 / (Rc > Rn ? Rc : Rn) : 150); i++) { fn f[] = {c1, c2, n1, n2}; for (int k = 0; k < 4; k++) for (int q = 0; q < 4; q++) { double t = go(f[k]); if (i > 20 && t < m0[k]) m0[k] = t; } }
+                  if (!round) { double dc = m0[1] - m0[0], dn = m0[3] - m0[2]; Rc = 40 * (int)ceil(L / (dc > 40 ? dc : 40)); Rn = 16 * (int)ceil(L / (dn > 40 ? dn : 40)); }
+              }
+              double best = (m0[3] - m0[2]) / (Rn * 500.) / ((m0[1] - m0[0]) / (Rc * 100.)); fprintf(stderr, "clock step %.1f, ticks per cycle %.4f, empty instructions per cycle %.2f\n", step, (m0[1] - m0[0]) / (Rc * 100.), 1 / best); if (argc > 1) best = 1 / atof(argv[1]);
+              static char line[8192], hex[4096]; int id, n;
+              while (fgets(line, sizeof line, stdin)) {
+                  if (sscanf(line, "%d %d %4095s", &id, &n, hex) != 3) continue; int len = strlen(hex) / 2; uint8_t code[2048]; for (int i = 0; i < len; i++) { unsigned v; sscanf(hex + 2 * i, "%2x", &v); code[i] = v; }
+                  int u = U0 / n / 4 * 4; if (u < 8) u = 8; mprotect(buf[4], 2 * CODE, PROT_READ | PROT_WRITE); fn f1 = build(4, code, len, u, R0), f2 = build(5, code, len, 2 * u, R0); int Rp = R0; mprotect(buf[4], 2 * CODE, PROT_READ | PROT_EXEC);
+                  faults = 0; int st = sigsetjmp(out, 1);
+                  if (!st) { running = 1; refill(); go(f2); refill(); go(f1); refill(); go(f2); double q1 = 1e18, q2 = 1e18; for (int i = 0; i < 3; i++) { double v; refill(); v = go(f1); if (v < q1) q1 = v; refill(); v = go(f2); if (v < q2) q2 = v; }
+                      Rp = R0 * (int)ceil(L / (q2 - q1 > 40 ? q2 - q1 : 40)); if (Rp > R0) { mprotect(buf[4], 2 * CODE, PROT_READ | PROT_WRITE); build(4, code, len, u, Rp); build(5, code, len, 2 * u, Rp); mprotect(buf[4], 2 * CODE, PROT_READ | PROT_EXEC); refill(); go(f2); refill(); go(f1); }
+                      fn f[] = {c1, c2, n1, n2, f1, f2}; double m[2][6], e[2] = {0}, t = 1, w = 9; int good = 0; for (int k = 0; k < 12; k++) m[k / 6][k % 6] = 1e18;
+                      for (int i = 0; i < TRY && !good; i++) {
+                          for (int q = 0; q < 3; q++) for (int k = 0; k < 4; k++) { double v = go(f[k]); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          for (int k = 4; k < 6; k++) for (int q = 0; q < ROW; q++) { refill(); double v = go(f[k]); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          if (i < 3 || i % 2 == 0) continue;                          // odd and even rounds give two separate estimates that must agree
+                          double a[6]; for (int k = 0; k < 6; k++) a[k] = m[0][k] < m[1][k] ? m[0][k] : m[1][k]; t = (a[1] - a[0]) / (Rc * 100.); w = (a[3] - a[2]) / (Rn * 500.) / t;
+                          for (int h = 0; h < 2; h++) e[h] = (m[h][5] - m[h][4]) / (Rp * (double)u) / t; double d = e[0] > e[1] ? e[0] - e[1] : e[1] - e[0]; good = w < 1.04 * best && w > .96 * best && d < .005 + .01 * e[0]; }
+                      running = 0; double v = ((m[0][5] < m[1][5] ? m[0][5] : m[1][5]) - (m[0][4] < m[1][4] ? m[0][4] : m[1][4])) / (Rp * (double)u) / t; printf("%d %d %.4f %.4f %.4f\n", id, good ? 0 : 1, v, e[0] > e[1] ? e[0] - e[1] : e[1] - e[0], t);
+                  } else { running = 0; _mm_setcsr(0x9FC0); printf("%d %d 0 0 0\n", id, st); }
+                  fflush(stdout); if (npages > 50000) { for (int i = 0; i < npages; i++) munmap((void *)pages[i], 4096); npages = 0; }
+              }
+              return 0;
+          }
+          END_OF_FILE
+          cat > kit/time_cpu.py <<'END_OF_FILE'
+          # times all pieces on this CPU. A timing counts only when two separate passes agree
+          import subprocess, json, gzip, os, time, sys
+          T0 = time.time(); MIN = float(sys.argv[1]); JOB = int(sys.argv[2]); info = {}; log = []; os.makedirs('out', exist_ok=True)
+          for l in open('/proc/cpuinfo'):
+              if ':' in l: k, v = l.split(':', 1); info.setdefault(k.strip(), v.strip())
+          cpu = {k: info.get(k, '') for k in ('vendor_id', 'model name', 'cpu family', 'model', 'stepping')}; print('machine', JOB, cpu, flush=True)
+          if JOB > 6 and 'EPYC 7763' in cpu['model name']: json.dump(dict(cpu, skipped=1), open('out/cpu.json', 'w')); print('This CPU is very common here. The first machines time it, so this one stops.'); sys.exit()
+          W = sorted(float(subprocess.run(['./timer'], input='', capture_output=True, text=True).stderr.split()[-1]) for _ in range(40))[-3]; print('empty instructions per cycle:', W, flush=True)
+          def timer(todo):                                              # [(id, number of instructions, hex)] -> {id: (status, cycles)}
+              out, note, q = {}, '', list(todo)
+              while q:                                                  # if a piece stops the program, skip it and start again
+                  p = subprocess.run(['./timer', str(W)], input='\n'.join('%d %d %s' % x for x in q) + '\n', capture_output=True, text=True); note = p.stderr.strip() or note; done = 0
+                  for l in p.stdout.splitlines():
+                      a = l.split()
+                      if len(a) == 5: out[int(a[0])] = (int(a[1]), float(a[2])); done += 1
+                  if done < len(q): out[q[done][0]] = (9, 0.)
+                  q = q[done + 1:]
+              return out, note
+          def settle(items, minutes, name):                             # keeps up to 6000 pieces in work, times them again and again until two timings agree, then takes new ones
+              queue, now, got, runs, res, t, r = list(items)[::-1], [], {}, {}, {}, time.time(), 0
+              while time.time() - t < 60 * minutes:
+                  while queue and len(now) < 6000: now.append(queue.pop())
+                  if not now: break
+                  o, note = timer(now); keep = []; r += 1; quiet = 0
+                  for x in now:
+                      st, c = o.get(x[0], (9, 0.)); g = got.setdefault(x[0], []); runs[x[0]] = runs.get(x[0], 0) + 1
+                      if st > 1: res[x[0]] = -st; continue               # cannot run alone on this CPU
+                      if st == 0 and c > 0: g.append(c); g.sort(); quiet += 1
+                      if len(g) > 1 and g[1] - g[0] <= max(.02 * g[0], .01): res[x[0]] = (g[0] + g[1]) / 2
+                      elif len(g) < 8 and runs[x[0]] < 60: keep.append(x)
+                  if r in (1, 2) or r % 10 == 0: log.append('%s round %d: %d of %d quiet, %d finished, %d waiting, %.0f s | %s' % (name, r, quiet, len(now), sum(v > 0 for v in res.values()), len(queue) + len(keep), time.time() - t, note)); print(log[-1], flush=True)
+                  now = keep
+              return res
+          P = [l.split() for l in open('pieces.txt')]; Q = [(l.split(' | ')[0], *w.split(':')) for l in open('probes.txt') if ' | ' in l for w in l.split(' | ')[1].split()]
+          test = settle([(0, 1, '4801d8'), (1, 1, '0fafc0'), (2, 1, '90'), (3, 1, 'f20f59c1'), (4, 1, 'f20f58c1'), (5, 1, '488b00')], 1, 'test'); print('add, multiply, nop, decimal multiply, decimal add, load:', test, flush=True)
+          probe = settle([(j, max(1, len(q[2]) // 7), q[2]) for j, q in enumerate(Q)], 4, 'delays')
+          y = settle([(j, int(n), h) for j, (n, h) in enumerate(P) if n != '0'], MIN, 'pieces')
+          with gzip.open('out/timings.txt.gz', 'wt') as f: f.writelines('%.4f\n' % y.get(j, 0) for j in range(len(P)))      # one line for each line of pieces.txt: cycles, 0 = no steady timing, below 0 = cannot run alone
+          good = sum(c > 0 for c in y.values()); json.dump(dict(cpu, width=W, pieces=len(P), timed=good, test=test, probes=[[*q, probe.get(j)] for j, q in enumerate(Q)], log=log, minutes=(time.time() - T0) / 60), open('out/cpu.json', 'w')); print('%d pieces timed in %.1f minutes' % (good, (time.time() - T0) / 60))
+          END_OF_FILE
+          cat > kit/collect.py <<'END_OF_FILE'
+          # keeps the two best runs of every CPU type and writes a small table
+          import json, glob, gzip, os, shutil
+          R = {}
+          for f in glob.glob('all/*/cpu.json'):
+              d = json.load(open(f))
+              if d.get('skipped'): continue
+              R.setdefault((d['vendor_id'], d['model name'], d['cpu family'], d['model']), []).append((d['timed'], os.path.dirname(f), d))
+          rows = ['| CPU | family, model | runs | timed pieces | multiply | decimal multiply | decimal add |', '| --- | --- | --- | --- | --- | --- | --- |']; os.makedirs('final', exist_ok=True)
+          for k, v in sorted(R.items()):
+              v.sort(key=lambda x: -x[0]); d = v[0][2]; t = d['test']; rows.append('| %s | %s, %s | %d | %d of %d | %s | %s | %s |' % (k[1], k[2], k[3], len(v), v[0][0], d['pieces'], *('%.2f' % t[q] if q in t else '-' for q in '134')))
+              for n, (_, p, _) in enumerate(v[:2]): shutil.copytree(p, 'final/%s_%s_%s_run%d' % ('amd' if 'AMD' in k[0] else 'intel', k[2], k[3], n + 1))
+          with gzip.open('final/pieces.txt.gz', 'wb') as f: f.write(open('kit/pieces.txt', 'rb').read())
+          open('final/summary.md', 'w').write('\n'.join(rows) + '\n'); print('\n'.join(rows))
+          if os.environ.get('GITHUB_STEP_SUMMARY'): open(os.environ['GITHUB_STEP_SUMMARY'], 'a').write('\n'.join(rows) + '\n')
+          END_OF_FILE
+          cat > kit/probes.txt <<'END_OF_FILE'
+          load r64 | in1:488b4078
+          mov r64, r64 | in1:4889c0
+          lea r64, [base+d] | in1:488d80a0020000
+          xor r32, r32 | own:31d84585ff in1+1:31d84585ff488d1c00
+          cmp r64, r64 | out:4839d8480f45c3
+          mov r32, r32 | in1:89c0
+          test r64, r64 | out:4885d8480f45c3
+          add r64, imm | own:4883c0084585ff
+          cmp r32, imm | out:83f801480f45c3
+          lea r64, [base+index*s] | in1:488d0450 in2:488d0443
+          and r32, imm | own:83e0034585ff
+          test r32, r32 | out:85d8480f45c3
+          shl r64, imm | own:48c1e0394585ff
+          add r64, r64 | own:4801d84585ff in1+1:4801d84585ff488d1c00
+          cmp r32, r32 | out:39d8480f45c3
+          lea r32, [base+d] | in1:8d40ff
+          and r64, imm | own:4883e0f04585ff
+          sub r64, imm | own:4883e8704585ff
+          sub r64, r64 | own:4829d84585ff in1+1:4829d84585ff488d1c00
+          cmp r8, imm | out:3c01480f45c3
+          cmp r64, imm | out:4883f805480f45c3
+          shr r32, imm | own:c1e8094585ff
+          test r8, r8 | out:84d8480f45c3
+          sar r64, imm | own:48c1f8024585ff
+          add r32, imm | own:83c0014585ff
+          sub r32, imm | own:83e8044585ff
+          test r8, imm | out:f6c001480f45c3
+          lea r64, [base+index] | in1:488d0410 in2:488d0403
+          movzx r32, r8 | in1:0fb6c0
+          shr r64, imm | own:48c1e83a4585ff
+          movsxd r64, r32 | in1:4863c0
+          sub r32, r32 | own:29d84585ff in1+1:29d84585ff488d1c00
+          sete r8 | flags+1:0f94c084c0
+          and r32, r32 | own:21d84585ff in1+1:21d84585ff488d1c00
+          add r32, r32 | own:01d84585ff in1+1:01d84585ff488d1c00
+          or r64, r64 | own:4809d84585ff in1+1:4809d84585ff488d1c00
+          cmp r16, imm | out:6683f801480f45c3
+          or r32, r32 | own:09d84585ff in1+1:09d84585ff488d1c00
+          cmove r64, r64 | own:480f44c34585ff in1+1:480f44c34585ff488d1c00 flags+1:480f44c34885c0
+          cmovne r64, r64 | own:480f45c34585ff in1+1:480f45c34585ff488d1c00 flags+1:480f45c34885c0
+          setne r8 | flags+1:0f95c084c0
+          imul r64, r64 | own:480fafc34585ff in1+1:480fafc34585ff488d1c00
+          shl r64, r8 | own:48d3e04585ff cl+1:48d3e04585ff8d0c00
+          lea r32, [base+index*s] | in1:8d04d0 in2:8d04c3
+          shr r8, imm | own:c0e8024585ff
+          lea r64, [base+index+d] | in1:488d441001 in2:488d440301
+          lea r32, [base+index] | in1:8d441000 in2:8d440300
+          shl r32, imm | own:c1e0044585ff
+          test r32, imm | out:f7c00000000e480f45c3
+          shr r16, imm | own:66c1e8084585ff
+          and r64, r64 | own:4821d84585ff in1+1:4821d84585ff488d1c00
+          lea r64, [base+index*s+d] | in1:488d84d088000000 in2:488d84c388000000
+          or r64, imm | own:4881c8526564534585ff
+          or r32, imm | own:83c8104585ff
+          movzx r32, r16 | in1:0fb7c0
+          vmovapd x128, x128 | in1:c5f928c0
+          xor r32, imm | own:83f03f4585ff
+          cmovne r32, r32 | own:0f45c34585ff in1+1:0f45c34585ff488d1c00 flags+1:0f45c34885c0
+          sbb r32, r32 | own:19d84585ff in1+1:19d84585ff488d1c00 flags+1:19d84885c0
+          cdqe  | own:4898
+          vaddsd x128, x128, x128 | in1:c5fb58c2 in2:c5f358c0
+          imul r64, r64, imm | in1:486bc0484585ff
+          sar r32, imm | own:d1f84585ff
+          shr r64, r8 | own:48d3e84585ff cl+1:48d3e84585ff8d0c00
+          setbe r8 | flags+1:0f96c084c0
+          test r64, imm | out:48f7c0feffffff480f45c3
+          vmovaps x128, x128 | in1:c5f828c0
+          vmulsd x128, x128, x128 | in1:c5fb59c2 in2:c5f359c0
+          cmove r32, r32 | own:0f44c34585ff in1+1:0f44c34585ff488d1c00 flags+1:0f44c34885c0
+          not r64 | own:48f7d0
+          imul r32, r32 | own:0fafc34585ff in1+1:0fafc34585ff488d1c00
+          test r16, r16 | out:6685d8480f45c3
+          cmp r8, r8 | out:38d8480f45c3
+          vxorpd x128, x128, x128 | in1:c5f957c2 in2:c5f157c0
+          neg r32 | own:f7d84585ff
+          pxor x128, x128 | own:660fefc1 in1+1:660fefc10f54c8
+          mov r8, r8 | in1:88c0
+          cmovbe r64, r64 | own:480f46c34585ff in1+1:480f46c34585ff488d1c00 flags+1:480f46c34885c0
+          neg r64 | own:48f7d84585ff
+          inc r64 | own:48ffc04585ff
+          lea r32, [base+index+d] | in1:8d441001 in2:8d440301
+          seta r8 | flags+1:0f97c084c0
+          or r8, r8 | own:08d84585ff in1+1:08d84585ff488d1c00
+          not r32 | own:f7d0
+          shl r32, r8 | own:d3e04585ff cl+1:d3e04585ff8d0c00
+          xor r64, r64 | own:4831d84585ff in1+1:4831d84585ff488d1c00
+          xor r64, imm | own:4883f03f4585ff
+          setb r8 | flags+1:0f92c084c0
+          vandps x128, x128, x128 | in1:c5f854c2 in2:c5f054c0
+          and r8, imm | own:80e0304585ff
+          bsr r64, r64 | own:480fbdc34585ff in1+1:480fbdc34585ff488d1c00
+          setg r8 | flags+1:0f9fc084c0
+          movaps x128, x128 | in1:0f28c0
+          vandpd x128, x128, x128 | in1:c5f954c2 in2:c5f154c0
+          pcmpeqb x128, x128 | own:660f74c1 in1+1:660f74c10f54c8
+          cmovb r64, r64 | own:480f42c34585ff in1+1:480f42c34585ff488d1c00 flags+1:480f42c34885c0
+          setp r8 | flags+1:0f9ac084c0
+          dec r64 | own:48ffc84585ff
+          inc r32 | own:ffc04585ff
+          cmovae r64, r64 | own:480f43c34585ff in1+1:480f43c34585ff488d1c00 flags+1:480f43c34885c0
+          vxorps x128, x128, x128 | in1:c5f857c2 in2:c5f057c0
+          xor r8, r8 | own:30d84585ff in1+1:30d84585ff488d1c00
+          cmovg r64, r64 | own:480f4fc34585ff in1+1:480f4fc34585ff488d1c00 flags+1:480f4fc34885c0
+          cmova r64, r64 | own:480f47c34585ff in1+1:480f47c34585ff488d1c00 flags+1:480f47c34885c0
+          lea r32, [base+index*s+d] | in1:8d44d008 in2:8d44c308
+          vaddss x128, x128, x128 | in1:c5fa58c2 in2:c5f258c0
+          cmovg r32, r32 | own:0f4fc34585ff in1+1:0f4fc34585ff488d1c00 flags+1:0f4fc34885c0
+          vsubsd x128, x128, x128 | in1:c5fb5cc2 in2:c5f35cc0
+          vpcmpgtb x128, x128, x128 | in1:c5f964c2 in2:c5f164c0
+          movsx r32, r8 | in1:0fbec0
+          vmulss x128, x128, x128 | in1:c5fa59c2 in2:c5f259c0
+          vfmadd231ps y256, y256, y256 | own:c4e275b8c2 in1+1:c4e275b8c20f54c8 in2+1:c4e275b8c20f54d0
+          cmova r32, r32 | own:0f47c34585ff in1+1:0f47c34585ff488d1c00 flags+1:0f47c34885c0
+          movapd x128, x128 | in1:660f28c0
+          setae r8 | flags+1:0f93c084c0
+          cmovl r32, r32 | own:0f4cc34585ff in1+1:0f4cc34585ff488d1c00 flags+1:0f4cc34885c0
+          sbb r64, imm | own:4883d8ff4585ff flags+1:4883d8ff4885c0
+          cmovle r32, r32 | own:0f4ec34585ff in1+1:0f4ec34585ff488d1c00 flags+1:0f4ec34885c0
+          bsr r32, r32 | own:0fbdc34585ff in1+1:0fbdc34585ff488d1c00
+          andps x128, x128 | own:0f54c1 in1+1:0f54c10f54c8
+          addps x128, x128 | own:0f58c1 in1+1:0f58c10f54c8
+          cmovbe r32, r32 | own:0f46c34585ff in1+1:0f46c34585ff488d1c00 flags+1:0f46c34885c0
+          mulss x128, x128 | own:f30f59c1 in1+1:f30f59c10f54c8
+          cmovle r64, r64 | own:480f4ec34585ff in1+1:480f4ec34585ff488d1c00 flags+1:480f4ec34885c0
+          shr r32, r8 | own:d3e84585ff cl+1:d3e84585ff8d0c00
+          bswap r32 | own:0fc8
+          sbb r64, r64 | own:4819d84585ff in1+1:4819d84585ff488d1c00 flags+1:4819d84885c0
+          tzcnt r64, r64 | in1:f3480fbcc04585ff
+          mul r32 | own:f7e04585ff
+          addss x128, x128 | own:f30f58c1 in1+1:f30f58c10f54c8
+          xorpd x128, x128 | own:660f57c1 in1+1:660f57c10f54c8
+          cmovns r64, r64 | own:480f49c34585ff in1+1:480f49c34585ff488d1c00 flags+1:480f49c34885c0
+          cmovae r32, r32 | own:0f43c34585ff in1+1:0f43c34585ff488d1c00 flags+1:0f43c34885c0
+          vzeroupper  | own:c5f877 in1+1:c5f8770f54c8 in2+1:c5f8770f54d0
+          cmovge r64, r64 | own:480f4dc34585ff in1+1:480f4dc34585ff488d1c00 flags+1:480f4dc34885c0
+          cmp r16, r16 | out:6639d8480f45c3
+          addpd x128, x128 | own:660f58c1 in1+1:660f58c10f54c8
+          cmovb r32, r32 | own:0f42c34585ff in1+1:0f42c34585ff488d1c00 flags+1:0f42c34885c0
+          cmovge r32, r32 | own:0f4dc34585ff in1+1:0f4dc34585ff488d1c00 flags+1:0f4dc34885c0
+          movdqa x128, x128 | in1:660f6fc0
+          movsx r64, r8 | in1:480fbec0
+          vfmadd231pd y256, y256, y256 | own:c4e2f5b8c2 in1+1:c4e2f5b8c20f54c8 in2+1:c4e2f5b8c20f54d0
+          vfmadd231pd x128, x128, x128 | own:c4e2f1b8c2 in1+1:c4e2f1b8c20f54c8 in2+1:c4e2f1b8c20f54d0
+          andpd x128, x128 | own:660f54c1 in1+1:660f54c10f54c8
+          vpandn x128, x128, x128 | in1:c5f9dfc2 in2:c5f1dfc0
+          vpand x128, x128, x128 | in1:c5f9dbc2 in2:c5f1dbc0
+          vpor x128, x128, x128 | in1:c5f9ebc2 in2:c5f1ebc0
+          and r8, r8 | own:20d84585ff in1+1:20d84585ff488d1c00
+          xorps x128, x128 | own:0f57c1 in1+1:0f57c10f54c8
+          sar r64, r8 | own:48d3f84585ff cl+1:48d3f84585ff8d0c00
+          dec r32 | own:ffc84585ff
+          mulsd x128, x128 | own:f20f59c1 in1+1:f20f59c10f54c8
+          vfmadd231ps x128, x128, x128 | own:c4e271b8c2 in1+1:c4e271b8c20f54c8 in2+1:c4e271b8c20f54d0
+          vcvtsi2sd x128, x128, r64 | in1:c4e1fb2ac2
+          bt r32, r32 | out:0fa3d8480f45c3
+          addsd x128, x128 | own:f20f58c1 in1+1:f20f58c10f54c8
+          cmovns r32, r32 | own:0f49c34585ff in1+1:0f49c34585ff488d1c00 flags+1:0f49c34885c0
+          imul r32, r32, imm | in1:69c0cdcccccc4585ff
+          mulps x128, x128 | own:0f59c1 in1+1:0f59c10f54c8
+          cmovl r64, r64 | own:480f4cc34585ff in1+1:480f4cc34585ff488d1c00 flags+1:480f4cc34885c0
+          mulpd x128, x128 | own:660f59c1 in1+1:660f59c10f54c8
+          cmovs r64, r64 | own:480f48c34585ff in1+1:480f48c34585ff488d1c00 flags+1:480f48c34885c0
+          pshufd x128, x128, imm | in1:660f70c044
+          setl r8 | flags+1:0f9cc084c0
+          bt r64, r64 | out:480fa3d8480f45c3
+          setnp r8 | flags+1:0f9bc084c0
+          cvtsi2sd x128, r64 | own:f2480f2ac3
+          vsubss x128, x128, x128 | in1:c5fa5cc2 in2:c5f25cc0
+          shufps x128, x128, imm | own:0fc6c101 in1+1:0fc6c1010f54c8
+          movsx r32, r16 | in1:0fbfc0
+          setle r8 | flags+1:0f9ec084c0
+          cvtps2pd x128, x128 | in1:0f5ac0
+          subsd x128, x128 | own:f20f5cc1 in1+1:f20f5cc10f54c8
+          lea r64, [base] | in1:488d00
+          subss x128, x128 | own:f30f5cc1 in1+1:f30f5cc10f54c8
+          imul r64 | own:48f7e84585ff
+          maxpd x128, x128 | own:660f5fc1 in1+1:660f5fc10f54c8
+          vxorpd y256, y256, y256 | in1:c5fd57c2 in2:c5f557c0
+          psubb x128, x128 | own:660ff8c1 in1+1:660ff8c10f54c8
+          sar r32, r8 | own:d3f84585ff cl+1:d3f84585ff8d0c00
+          vfmadd231ss x128, x128, x128 | own:c4e271b9c2 in1+1:c4e271b9c20f54c8 in2+1:c4e271b9c20f54d0
+          cmovs r32, r32 | own:0f48c34585ff in1+1:0f48c34585ff488d1c00 flags+1:0f48c34885c0
+          bsf r64, r64 | own:480fbcc34585ff in1+1:480fbcc34585ff488d1c00
+          por x128, x128 | own:660febc1 in1+1:660febc10f54c8
+          or r8, imm | own:80c8044585ff
+          vfnmadd231ps y256, y256, y256 | own:c4e275bcc2 in1+1:c4e275bcc20f54c8 in2+1:c4e275bcc20f54d0
+          mul r64 | own:48f7e04585ff
+          store then load r64 | own:488907488b07
+          END_OF_FILE
+          cat > prepare.py <<'END_OF_FILE'
+          # makes the list of code pieces from the published data and marks the ones that must not be run alone
+          import csv, urllib.request, zlib, time, json
+          from iced_x86 import Decoder, FlowControl, Mnemonic, Register, OpKind
+          URL = 'https://raw.githubusercontent.com/andreas-abel/uiCA-eval/531be9a84c9eb7116fc61ebffba57e212c6a778d/%s/%s_uica.csv'
+          BAD = {getattr(Mnemonic, m) for m in 'SYSCALL CPUID RDTSC RDTSCP LDMXCSR VLDMXCSR STD CLI STI HLT XGETBV XSETBV RDPMC RDRAND RDSEED PAUSE MONITOR MWAIT FXSAVE FXRSTOR XSAVE XRSTOR EMMS'.split() if hasattr(Mnemonic, m)}
+          def safe(h):
+              n = 0
+              for i in Decoder(64, bytes.fromhex(h)):
+                  n += 1
+                  if i.is_invalid or i.flow_control != FlowControl.NEXT or i.is_privileged or i.mnemonic in BAD or i.is_string_instruction or i.segment_prefix in (Register.FS, Register.GS): return 0
+                  if any(Register.ST0 <= i.op_register(k) <= Register.MM7 for k in range(i.op_count) if i.op_kind(k) == OpKind.REGISTER) or i.fpu_stack_increment_info().increment: return 0
+              return n if n <= 32 else 0
+          H = set()
+          for c in 'snb ivb hsw bdw skl clx icl tgl rkl'.split():
+              for t in range(5):
+                  try: urllib.request.urlretrieve(URL % (c, c), 'x.csv'); break
+                  except Exception as e: print('retry', c, e); time.sleep(10)
+              H |= {r['hex'] for r in csv.DictReader(open('x.csv'))}; print(c, len(H), flush=True)
+          H = sorted(H, key=lambda h: (zlib.crc32(h.encode()), h))
+          with open('kit/pieces.txt', 'w') as f: f.writelines(f'{safe(h)} {h}\n' for h in H)
+          print(len(H), 'pieces')
+          END_OF_FILE
+      - name: get the list of code pieces
+        run: |
+          python3 -m pip install --quiet --break-system-packages iced-x86==1.22.0
+          python3 prepare.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kit
+          path: kit
+          retention-days: 5
+  time:
+    needs: prepare
+    name: machine ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kit
+          path: kit
+      - name: time all pieces on this machine
+        env:
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          cd kit
+          gcc -O2 -w -o timer timer.c -lm
+          python3 time_cpu.py 25 "$MACHINE"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: machine-${{ matrix.machine }}
+          path: kit/out
+          if-no-files-found: ignore
+          retention-days: 10
+  collect:
+    needs: time
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kit
+          path: kit
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: machine-*
+          path: all
+      - name: keep the two best runs of each CPU
+        run: python3 kit/collect.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cpu_timings
+          path: final
+          retention-days: 90
