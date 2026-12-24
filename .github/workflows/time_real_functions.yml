@@ -1,0 +1,2867 @@
+# Times 405 small real C functions, each compiled in several ways, on the different CPUs of GitHub's free machines.
+# How to use: in your public repository open the folder .github/workflows, choose "Add file", "Upload files", drop this file in and press "Commit changes".
+# Then open "Actions", choose "time real functions" on the left, press "Run workflow". After about 5 to 15 minutes the finished run shows a file named "function_timings" at the bottom.
+# The functions come from the public collection AnghaBench (github.com/brenocfg/AnghaBench). Only their machine code is stored here.
+# BoundNet's and llvm-mca's predictions for these functions were made before the timing. SHA-256 of that file (predictions.json): 1ed787871eea6b2a326a5f5c73b8d15fd7fa950c162e2beab1396602a64d3f86
+name: time real functions
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  time:
+    name: machine ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - name: write the programs
+        run: |
+          mkdir -p kit
+          cd kit
+          cat > fun.c <<'END_OF_FILE'
+          // Times whole small functions on the CPU this program runs on: real machine code, called with real inputs.
+          // Idea: call the function R times and 2R times in a row; the difference divided by R is the cost of one call.
+          // Clock ticks are turned into real CPU cycles with a chain of 1-cycle additions that is timed next to every sample.
+          // Noise only makes code slower, so the fastest of many samples is used.
+          // Quiet check: a row of empty instructions (nop) is timed next to every sample. If even its fastest run is slower than this CPU can do, another user shares the core, and the result is dropped.
+          // stdin: lines "id R writes fill arrays n arg1 ... argn hex"; stdout: "id status cycles_per_call spread"
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <signal.h>
+          #include <setjmp.h>
+          #include <sys/mman.h>
+          #include <math.h>
+          #include <x86intrin.h>
+          #define LEN 16384
+          #define CODE (1 << 18)
+          #define TRY 96
+          #define AT(k) (0x10000000ull + (k) * 0x1000000ull + (k) * 0x240ull)
+          typedef void (*fn)(void); typedef uint64_t (*F6)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+          static uint8_t *data, *buf[4], *code, model[6][LEN]; static sigjmp_buf out; static volatile int running; static volatile uint64_t sink;
+          static double fake;      // only for testing: pretends that the clock is coarse
+          static uint64_t tsc(void) { uint64_t x = __rdtsc(); return fake > 0 ? (uint64_t)(floor(x / fake) * fake) : x; }
+          static void on_fault(int sig) { if (!running) _exit(3); siglongjmp(out, sig == SIGFPE ? 2 : sig == SIGILL ? 3 : 4); }
+          static void fill(int p, int k) {      // the same contents as in the check with the emulator
+              uint8_t *d = model[k]; memset(d, 0, LEN);
+              for (int i = 0; i < 1000; i++) { uint32_t v = (i * 7 + 3) % 101 + 1, w = (i * 7 + 3 + k) % 101 + 1; uint64_t q = v; uint16_t s = w;
+                  if (p == 0) d[i] = 97 + i % 23; if (p == 1) memcpy(d + 4 * i, &v, 4); if (p == 3) memcpy(d + 8 * i, &q, 8); if (p == 5) d[i] = 97 + (i * (k + 1) + k) % 23; if (p == 6) memcpy(d + 2 * i, &s, 2); }
+              if (p == 4) memset(d, 255, 8000);
+          }
+          static fn row(int k, const uint8_t *c, int len, int u, int reps) {      // u copies of one instruction, reps times
+              uint8_t *p = buf[k]; *p++ = 0xB9; memcpy(p, &reps, 4); p += 4; uint8_t *l = p; for (int i = 0; i < u; i++) { memcpy(p, c, len); p += len; }
+              memcpy(p, (uint8_t[]){0xFF, 0xC9, 0x0F, 0x85}, 4); p += 4; int32_t d = (int32_t)(l - (p + 4)); memcpy(p, &d, 4); p += 4; *p = 0xC3; return (fn)buf[k];
+          }
+          static double go(fn f) { _mm_lfence(); uint64_t a = tsc(); _mm_lfence(); __asm__ volatile("call *%0" : : "r"(f) : "rax", "rcx", "memory", "cc"); _mm_lfence(); return (double)(tsc() - a); }
+          static double clock_step(void) {
+              static uint8_t seen[401]; int n = 0, c = 0;
+              for (int i = 0; i < 100000; i++) { _mm_lfence(); uint32_t a = (uint32_t)tsc(); _mm_lfence(); for (volatile int k = i % 97; k > 0; k--); _mm_lfence(); uint32_t d = (uint32_t)tsc() - a; if (d < 400) seen[d] = 1; }
+              for (int d = 100; d < 400; d++) if (seen[d]) { n++; if (!seen[d - 1]) c++; }
+              return n > 90 ? 300. / n : 300. / (c > 0 ? c : 1);
+          }
+          int main(int argc, char **argv) {
+              static uint8_t alt[1 << 16]; stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt}; sigaltstack(&ss, 0); struct sigaction sa = {.sa_handler = on_fault, .sa_flags = SA_ONSTACK | SA_NODEFER}; int sg[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP}; for (int i = 0; i < 5; i++) sigaction(sg[i], &sa, 0);
+              data = mmap(0, 5 * CODE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (int k = 0; k < 4; k++) buf[k] = data + k * CODE; code = data + 4 * CODE;
+              for (int k = 0; k < 6; k++) if (mmap((void *)(AT(k) & ~4095ull), LEN + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)(AT(k) & ~4095ull)) { fprintf(stderr, "no memory at the fixed place\n"); return 1; }
+              if (getenv("FAKE_STEP")) fake = atof(getenv("FAKE_STEP"));
+              uint8_t add[] = {0x48, 0x01, 0xC0}, nop[] = {0x0F, 0x1F, 0x40, 0}; double step = clock_step(), L = 200 * step; int Rc = 8, Rn = 8; fn c1, c2, n1, n2; double m0[4];
+              for (int round = 0; round < 2; round++) {
+                  mprotect(data, 4 * CODE, PROT_READ | PROT_WRITE); c1 = row(0, add, 3, 500, Rc); c2 = row(1, add, 3, 1000, Rc); n1 = row(2, nop, 4, 500, Rn); n2 = row(3, nop, 4, 1000, Rn); mprotect(data, 4 * CODE, PROT_READ | PROT_EXEC);
+                  for (int k = 0; k < 4; k++) m0[k] = 1e18; for (int i = 0; i < (round ? 200 + 3800 * 8 / (Rc > Rn / 4 ? Rc : Rn / 4) : 600); i++) { fn f[] = {c1, c2, n1, n2}; for (int k = 0; k < 4; k++) { double t = go(f[k]); if (i > 200 && t < m0[k]) m0[k] = t; } }
+                  if (!round) { double dc = m0[1] - m0[0], dn = m0[3] - m0[2]; Rc = 8 * (int)ceil(L / (dc > 40 ? dc : 40)); Rn = 8 * (int)ceil(L / (dn > 40 ? dn : 40)); } }
+              double best = (m0[3] - m0[2]) / Rn / ((m0[1] - m0[0]) / Rc); fprintf(stderr, "clock step %.1f, ticks per cycle %.4f, empty instructions per cycle %.2f\n", step, (m0[1] - m0[0]) / (Rc * 500.), 1 / best); if (argc > 1) best = 1 / atof(argv[1]);
+              static char line[20000];
+              while (fgets(line, sizeof line, stdin)) {
+                  int id, R, writes, p, na, n, at = 0, q; uint64_t a[6] = {0}; if (sscanf(line, "%d %d %d %d %d %d%n", &id, &R, &writes, &p, &na, &n, &at) != 6) continue;
+                  for (int i = 0; i < n; i++) { sscanf(line + at, "%lu%n", &a[i], &q); at += q; } while (line[at] == ' ') at++;
+                  mprotect(code, CODE, PROT_READ | PROT_WRITE); memset(code, 0xCC, 8192); for (int i = 0; ; i++) { unsigned v; if (line[at + 2 * i] <= ' ' || sscanf(line + at + 2 * i, "%2x", &v) != 1) break; code[i] = v; } mprotect(code, CODE, PROT_READ | PROT_EXEC);
+                  for (int k = 0; k < na; k++) { fill(p, k); memcpy((void *)AT(k), model[k], LEN); } F6 f = (F6)code; int st = sigsetjmp(out, 1);
+                  if (!st) { running = 1; fn w[] = {c1, c2, n1, n2}; double m[2][6], e[2] = {0}, t = 1, x = 9; int good = 0; for (int k = 0; k < 12; k++) m[k / 6][k % 6] = 1e18;
+                      for (int i = 0; i < TRY && !good; i++) {
+                          for (int k = 0; k < 4; k++) { if (k > 1) for (int j = 0; j < 16; j++) go(w[k]);      // the empty rows must be warm again after the long function calls
+                              double v = go(w[k]); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          for (int k = 4; k < 6; k++) { int r = k == 4 ? R : 2 * R; if (writes) for (int j = 0; j < na; j++) memcpy((void *)AT(j), model[j], LEN); else sink = f(a[0], a[1], a[2], a[3], a[4], a[5]);
+                              _mm_lfence(); uint64_t s = tsc(); _mm_lfence(); for (int j = 0; j < r; j++) sink = f(a[0], a[1], a[2], a[3], a[4], a[5]); _mm_lfence(); double v = (double)(tsc() - s); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          if (i % 8 != 7 || i < 15) continue;
+                          double b[6]; for (int k = 0; k < 6; k++) b[k] = m[0][k] < m[1][k] ? m[0][k] : m[1][k]; t = (b[1] - b[0]) / (Rc * 500.); x = (b[3] - b[2]) / Rn / ((b[1] - b[0]) / Rc);
+                          for (int h = 0; h < 2; h++) e[h] = (m[h][5] - m[h][4]) / R / t; double d = fabs(e[0] - e[1]); good = x < 1.04 * best && x > .96 * best && d < 1 + .01 * e[0]; }
+                      running = 0; double v = ((m[0][5] < m[1][5] ? m[0][5] : m[1][5]) - (m[0][4] < m[1][4] ? m[0][4] : m[1][4])) / R / t; printf("%d %d %.2f %.2f\n", id, good ? 0 : 1, v, fabs(e[0] - e[1]));
+                  } else { running = 0; printf("%d %d 0 0\n", id, st); }
+                  fflush(stdout); }
+              return 0;
+          }
+          END_OF_FILE
+          cat > timer.c <<'END_OF_FILE'
+          // Times short pieces of x86-64 machine code on the CPU this program runs on. No special counters needed.
+          // Idea: run the piece u and 2u times in a row; the difference divided by u is the cost of one round.
+          // Clock ticks are turned into real CPU cycles with a chain of 1-cycle additions that is timed next to every sample.
+          // Noise only makes code slower, so the fastest of many samples is used.
+          // Quiet check: a row of empty instructions (nop) is timed next to every sample. If even its fastest run is slower than this CPU can do, another user shares the core, and the result is dropped.
+          // The best possible speed of the empty row is given as an argument ("timer 6.00" = 6 per cycle); time_cpu.py finds it by starting this program many times.
+          // Coarse clocks: on some AMD CPUs the clock moves in steps of about 35 ticks. The size of the step is measured first, and every sample is made long enough for it.
+          // Decoded code: CPUs keep already decoded instructions in a small store, and code that is not in it runs slower. So each version of a piece is run many times in a row, and the fastest runs then come from that store, as in a real loop.
+          // Memory: every address the piece touches is mapped to one of four 4 KB pages, so all data stays in the first cache (idea from BHive, Chen et al. 2019).
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <signal.h>
+          #include <setjmp.h>
+          #include <errno.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          #include <math.h>
+          #include <x86intrin.h>
+          #define CODE (1 << 18)
+          #define TRY 24           // rounds tried at most
+          typedef void (*fn)(void);
+          static uint8_t *data; static uint8_t *buf[6]; static int fd, faults, npages; static uint64_t pages[60000]; static sigjmp_buf out; static volatile int running; static int avx;
+          static uint32_t V(int i) { return 0x10000000u + i * 0x01000000u + i * 0x100u; }     // each register points to its own place
+          static uint8_t *shared; static void refill(void) { uint64_t *p = (uint64_t *)shared; for (int i = 0; i < 2048; i++) p[i] = 0x24000A40u; }
+
+          static void on_fault(int sig, siginfo_t *si, void *ctx) {
+              if (!running) _exit(3);
+              if (sig != SIGSEGV) siglongjmp(out, sig == SIGFPE ? 2 : sig == SIGILL ? 3 : 4);
+              uint64_t a = (uint64_t)si->si_addr & ~4095ull; if (si->si_code == SI_KERNEL || a < 65536 || a >= (1ull << 47) - 4096) siglongjmp(out, 5);
+              if (a + 4096 > (uint64_t)data && a < (uint64_t)data + 4096 + 6 * CODE) siglongjmp(out, 6);
+              if (++faults > 400 || npages >= 60000) siglongjmp(out, 7);
+              void *m = mmap((void *)a, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, (a >> 24 & 3) << 12);
+              if (m != (void *)a) { if (m != MAP_FAILED) munmap(m, 4096); else if (errno == EEXIST) siglongjmp(out, 8);
+                  if (a >= 0x500000000000ull || mmap((void *)a, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (a >> 24 & 3) << 12) != (void *)a) siglongjmp(out, 8); }      // some cloud systems do not know NOREPLACE
+              pages[npages++] = a;
+          }
+          static uint8_t *rip(uint8_t *p, const uint8_t *op, int n, int slot, int after) { memcpy(p, op, n); int32_t d = (int32_t)((data + slot) - (p + n + 4 + after)); memcpy(p + n, &d, 4); return p + n + 4; }
+          #define B(...) do { uint8_t t_[] = {__VA_ARGS__}; memcpy(p, t_, sizeof t_); p += sizeof t_; } while (0)
+          #ifndef U0
+          #define U0 500           // instructions in the short version of a piece (the long version has twice as many)
+          #define R0 24            // repeats inside one sample, at least
+          #define ROW 8            // samples of one version in a row
+          #endif
+          static fn build(int k, const uint8_t *code, int len, int u, int reps) {      // u copies of the piece, reps times in one sample; slots in the data page: 0 stack pointer, 8 counter, 16 start, 24 end, 64 vector value
+              uint8_t *p = buf[k]; uint32_t r = reps; B(0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57);
+              p = rip(p, (uint8_t[]){0x48, 0x89, 0x25}, 3, 0, 0); p = rip(p, (uint8_t[]){0xC7, 0x05}, 2, 8, 4); memcpy(p, &r, 4); p += 4;
+              B(0x0F, 0xAE, 0xE8, 0x0F, 0x31); p = rip(p, (uint8_t[]){0x89, 0x05}, 2, 16, 0); uint8_t *loop = p;
+              if (avx) B(0xC5, 0xF8, 0x77);
+              for (int i = 0; i < 16; i++) { if (i > 7) *p++ = 0x44; *p++ = 0x0F; *p++ = 0x28; *p++ = 0x05 | (i & 7) << 3; int32_t d = (int32_t)((data + 64) - (p + 4)); memcpy(p, &d, 4); p += 4; }
+              for (int i = 0; i < 16; i++) { if (i > 7) *p++ = 0x41; *p++ = 0xB8 | (i & 7); uint32_t v = V(i); memcpy(p, &v, 4); p += 4; }
+              B(0x31, 0xC0, 0xB8, 0, 0, 0, 0x10); /* flags set, rax = V(0) */ B(0x0F, 0xAE, 0xE8);
+              for (int i = 0; i < u; i++) { memcpy(p, code, len); p += len; }
+              B(0x0F, 0xAE, 0xE8); p = rip(p, (uint8_t[]){0xFF, 0x0D}, 2, 8, 0); B(0x0F, 0x85); int32_t d = (int32_t)(loop - (p + 4)); memcpy(p, &d, 4); p += 4;
+              B(0x0F, 0xAE, 0xE8, 0x0F, 0x31); p = rip(p, (uint8_t[]){0x89, 0x05}, 2, 24, 0); p = rip(p, (uint8_t[]){0x48, 0x8B, 0x25}, 3, 0, 0); if (avx) B(0xC5, 0xF8, 0x77);
+              B(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xFC, 0xC3); return (fn)buf[k];
+          }
+          static double fake;      // only for testing: pretends that the clock is coarse
+          static uint32_t rough(uint32_t x) { return fake > 0 ? (uint32_t)(floor(x / fake) * fake) : x; }
+          static double go(fn f) { f(); return (double)(uint32_t)(rough(*(uint32_t *)(data + 24)) - rough(*(uint32_t *)(data + 16))); }
+          static double clock_step(void) {      // size of one step of the clock in ticks
+              static uint8_t seen[401]; int n = 0, c = 0;
+              for (int i = 0; i < 100000; i++) { _mm_lfence(); uint32_t a = rough((uint32_t)__rdtsc()); _mm_lfence(); for (volatile int k = i % 97; k > 0; k--); _mm_lfence(); uint32_t d = rough((uint32_t)__rdtsc()) - a; if (d < 400) seen[d] = 1; }
+              for (int d = 100; d < 400; d++) if (seen[d]) { n++; if (!seen[d - 1]) c++; }
+              return n > 90 ? 300. / n : 300. / (c > 0 ? c : 1);
+          }
+
+          int main(int argc, char **argv) {     // stdin: lines "id n_instructions hex"; stdout: "id status cycles spread ticks_per_cycle" (status 0 good, 1 not quiet, others: the piece cannot run alone)
+              __builtin_cpu_init(); avx = __builtin_cpu_supports("avx"); static uint8_t alt[1 << 16]; stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt}; sigaltstack(&ss, 0);
+              struct sigaction sa = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER}; int sg[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP}; for (int i = 0; i < 5; i++) sigaction(sg[i], &sa, 0);
+              data = mmap(0, 4096 + 6 * CODE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (int k = 0; k < 6; k++) buf[k] = data + 4096 + k * CODE;
+              fd = memfd_create("page", 0); if (fd < 0 || ftruncate(fd, 16384)) { perror("memfd"); return 1; } shared = mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); refill();
+              uint32_t vec[4] = {0x3F800000, 0x3FF00000, 0x3F800000, 0x3FF00000};   // 1.0 as float and as double: values stay normal
+              memcpy(data + 64, vec, 16); _mm_setcsr(0x9FC0);
+              uint8_t add[] = {0x48, 0x01, 0xD8}, nop[] = {0x0F, 0x1F, 0x40, 0}; fn c1, c2, n1, n2; int Rc = 40, Rn = 16; if (getenv("FAKE_STEP")) fake = atof(getenv("FAKE_STEP")); double step = clock_step(), L = 200 * step;      // a sample difference must be at least 200 steps long
+              double m0[4]; for (int round = 0; round < 2; round++) {      // first round: short samples, to choose the number of repeats; second round: the real one
+                  mprotect(buf[0], 4 * CODE, PROT_READ | PROT_WRITE); c1 = build(0, add, 3, 100, Rc); c2 = build(1, add, 3, 200, Rc); n1 = build(2, nop, 4, 500, Rn); n2 = build(3, nop, 4, 1000, Rn); mprotect(buf[0], 4 * CODE, PROT_READ | PROT_EXEC);
+                  for (int k = 0; k < 4; k++) m0[k] = 1e18; for (int i = 0; i < (round ? 20 + 980 * 40 / (Rc > Rn ? Rc : Rn) : 150); i++) { fn f[] = {c1, c2, n1, n2}; for (int k = 0; k < 4; k++) for (int q = 0; q < 4; q++) { double t = go(f[k]); if (i > 20 && t < m0[k]) m0[k] = t; } }
+                  if (!round) { double dc = m0[1] - m0[0], dn = m0[3] - m0[2]; Rc = 40 * (int)ceil(L / (dc > 40 ? dc : 40)); Rn = 16 * (int)ceil(L / (dn > 40 ? dn : 40)); }
+              }
+              double best = (m0[3] - m0[2]) / (Rn * 500.) / ((m0[1] - m0[0]) / (Rc * 100.)); fprintf(stderr, "clock step %.1f, ticks per cycle %.4f, empty instructions per cycle %.2f\n", step, (m0[1] - m0[0]) / (Rc * 100.), 1 / best); if (argc > 1) best = 1 / atof(argv[1]);
+              static char line[8192], hex[4096]; int id, n;
+              while (fgets(line, sizeof line, stdin)) {
+                  if (sscanf(line, "%d %d %4095s", &id, &n, hex) != 3) continue; int len = strlen(hex) / 2; uint8_t code[2048]; for (int i = 0; i < len; i++) { unsigned v; sscanf(hex + 2 * i, "%2x", &v); code[i] = v; }
+                  int u = U0 / n / 4 * 4; if (u < 8) u = 8; mprotect(buf[4], 2 * CODE, PROT_READ | PROT_WRITE); fn f1 = build(4, code, len, u, R0), f2 = build(5, code, len, 2 * u, R0); int Rp = R0; mprotect(buf[4], 2 * CODE, PROT_READ | PROT_EXEC);
+                  faults = 0; int st = sigsetjmp(out, 1);
+                  if (!st) { running = 1; refill(); go(f2); refill(); go(f1); refill(); go(f2); double q1 = 1e18, q2 = 1e18; for (int i = 0; i < 3; i++) { double v; refill(); v = go(f1); if (v < q1) q1 = v; refill(); v = go(f2); if (v < q2) q2 = v; }
+                      Rp = R0 * (int)ceil(L / (q2 - q1 > 40 ? q2 - q1 : 40)); if (Rp > R0) { mprotect(buf[4], 2 * CODE, PROT_READ | PROT_WRITE); build(4, code, len, u, Rp); build(5, code, len, 2 * u, Rp); mprotect(buf[4], 2 * CODE, PROT_READ | PROT_EXEC); refill(); go(f2); refill(); go(f1); }
+                      fn f[] = {c1, c2, n1, n2, f1, f2}; double m[2][6], e[2] = {0}, t = 1, w = 9; int good = 0; for (int k = 0; k < 12; k++) m[k / 6][k % 6] = 1e18;
+                      for (int i = 0; i < TRY && !good; i++) {
+                          for (int q = 0; q < 3; q++) for (int k = 0; k < 4; k++) { double v = go(f[k]); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          for (int k = 4; k < 6; k++) for (int q = 0; q < ROW; q++) { refill(); double v = go(f[k]); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          if (i < 3 || i % 2 == 0) continue;                          // odd and even rounds give two separate estimates that must agree
+                          double a[6]; for (int k = 0; k < 6; k++) a[k] = m[0][k] < m[1][k] ? m[0][k] : m[1][k]; t = (a[1] - a[0]) / (Rc * 100.); w = (a[3] - a[2]) / (Rn * 500.) / t;
+                          for (int h = 0; h < 2; h++) e[h] = (m[h][5] - m[h][4]) / (Rp * (double)u) / t; double d = e[0] > e[1] ? e[0] - e[1] : e[1] - e[0]; good = w < 1.04 * best && w > .96 * best && d < .005 + .01 * e[0]; }
+                      running = 0; double v = ((m[0][5] < m[1][5] ? m[0][5] : m[1][5]) - (m[0][4] < m[1][4] ? m[0][4] : m[1][4])) / (Rp * (double)u) / t; printf("%d %d %.4f %.4f %.4f\n", id, good ? 0 : 1, v, e[0] > e[1] ? e[0] - e[1] : e[1] - e[0], t);
+                  } else { running = 0; _mm_setcsr(0x9FC0); printf("%d %d 0 0 0\n", id, st); }
+                  fflush(stdout); if (npages > 50000) { for (int i = 0; i < npages; i++) munmap((void *)pages[i], 4096); npages = 0; }
+              }
+              return 0;
+          }
+          END_OF_FILE
+          cat > time_fun.py <<'END_OF_FILE'
+          # times all versions of all functions on this CPU, and also their loops alone. A timing counts only when two separate passes agree
+          import subprocess, json, gzip, os, time, sys
+          T0 = time.time(); MIN = float(sys.argv[1]); JOB = int(sys.argv[2]); info = {}; log = []; os.makedirs('out', exist_ok=True)
+          for l in open('/proc/cpuinfo'):
+              if ':' in l: k, v = l.split(':', 1); info.setdefault(k.strip(), v.strip())
+          cpu = {k: info.get(k, '') for k in ('vendor_id', 'model name', 'cpu family', 'model', 'stepping')}; print('machine', JOB, cpu, flush=True)
+          def width(prog): return sorted(float(subprocess.run([prog], input='', capture_output=True, text=True).stderr.split()[-1]) for _ in range(40))[-3]
+          def timer(prog, W, todo):                                     # [(number, line)] -> {number: (status, cycles)}
+              out, note, q = {}, '', list(todo)
+              while q:                                                  # if a piece stops the program, skip it and start again
+                  p = subprocess.run([prog, str(W)], input='\n'.join('%d %s' % x for x in q) + '\n', capture_output=True, text=True); note = p.stderr.strip() or note; done = 0
+                  for l in p.stdout.splitlines():
+                      a = l.split()
+                      if len(a) >= 4: out[int(a[0])] = (int(a[1]), float(a[2]), float(a[3])); done += 1
+                  if done < len(q): out[q[done][0]] = (9, 0., 0.)
+                  q = q[done + 1:]
+              return out, note
+          def settle(prog, now, minutes, small, name):                  # all of them again and again until the two fastest passes agree
+              W = width(prog); print(name, 'empty instructions per cycle:', W, flush=True); got, res, low, r, t = {}, {}, {}, 0, time.time()
+              while now and time.time() - t < 60 * minutes:
+                  o, note = timer(prog, W, now); keep = []; r += 1; quiet = 0
+                  for x in now:
+                      st, c, gap = o.get(x[0], (9, 0., 0.)); g = got.setdefault(x[0], [])
+                      if st > 1: res[x[0]] = -st; continue
+                      if c > 0 and gap <= .01 * c + small: low[x[0]] = min(c, low.get(x[0], c))      # the fastest time seen, also if the machine was not quiet
+                      if st == 0 and c > 0: g.append(c); g.sort(); quiet += 1
+                      if len(g) > 1 and g[1] - g[0] <= max(.02 * g[0], small): res[x[0]] = (g[0] + g[1]) / 2
+                      elif len(g) < 10: keep.append(x)
+                  if r < 4 or r % 10 == 0: log.append('%s round %d: %d of %d quiet, %d finished, %.0f s | %s' % (name, r, quiet, len(now), sum(v > 0 for v in res.values()), time.time() - t, note)); print(log[-1], flush=True)
+                  now = keep
+              return res, W, low
+          P = [l.strip() for l in open('functions.txt')]; res, W, low = settle('./fun', list(enumerate(P)), MIN, 2, 'functions')
+          B = [l.split() for l in open('loops.txt')]; L = [x[2] + ' ' + p.split()[-1][2 * int(x[0]):2 * int(x[1])] for x, p in zip(B, P)]; first = {}
+          for j, l in enumerate(L): first.setdefault(l, j)
+          bare, _, _ = settle('./timer', [(j, l) for l, j in first.items()], 5, .01, 'loops alone')
+          with gzip.open('out/lowest.txt.gz', 'wt') as f: f.writelines('%.2f\n' % low.get(j, 0) for j in range(len(P)))
+          with gzip.open('out/loops.txt.gz', 'wt') as f: f.writelines('%.4f\n' % bare.get(first[l], 0) for l in L)            # one line for each version: cycles of one round of the loop alone
+          with gzip.open('out/timings.txt.gz', 'wt') as f: f.writelines('%.2f\n' % res.get(j, 0) for j in range(len(P)))      # one line for each version: cycles of one call, 0 = no steady timing, below 0 = stopped
+          good = sum(c > 0 for c in res.values()); json.dump(dict(cpu, width=W, versions=len(P), timed=good, log=log, minutes=(time.time() - T0) / 60), open('out/cpu.json', 'w')); print('%d versions timed in %.1f minutes' % (good, (time.time() - T0) / 60))
+          END_OF_FILE
+          cat > loops.txt <<'END_OF_FILE'
+          16 32 6
+          11 26 6
+          16 32 6
+          12 26 4
+          16 30 4
+          16 30 4
+          16 29 4
+          16 29 4
+          8 20 4
+          16 61 12
+          9 52 12
+          16 59 12
+          16 72 12
+          16 60 12
+          15 60 12
+          16 61 12
+          16 66 13
+          25 67 12
+          16 67 14
+          8 59 14
+          16 67 14
+          20 78 15
+          16 66 13
+          16 43 8
+          12 34 7
+          16 38 7
+          16 36 7
+          11 38 8
+          16 43 8
+          16 39 8
+          16 38 8
+          17 33 5
+          16 33 5
+          16 33 5
+          16 32 5
+          16 33 5
+          10 27 5
+          12 29 5
+          16 33 5
+          16 32 5
+          16 32 5
+          8 24 5
+          12 25 4
+          16 29 4
+          16 28 4
+          16 28 4
+          8 20 4
+          11 25 4
+          16 30 4
+          16 30 4
+          16 29 4
+          16 28 4
+          8 19 4
+          16 34 5
+          14 31 5
+          16 34 5
+          8 26 5
+          16 33 6
+          14 29 5
+          16 31 5
+          13 30 6
+          16 32 5
+          26 46 6
+          32 52 6
+          32 51 6
+          32 54 6
+          22 44 6
+          16 46 11
+          16 49 11
+          16 46 11
+          16 50 11
+          16 85 18
+          29 90 18
+          32 93 18
+          10 81 18
+          16 81 20
+          8 77 18
+          16 85 18
+          14 23 3
+          16 25 3
+          16 25 3
+          8 17 3
+          23 42 6
+          24 43 6
+          32 51 6
+          16 37 6
+          8 29 6
+          23 42 6
+          24 43 6
+          32 51 6
+          16 37 6
+          8 29 6
+          16 35 6
+          16 37 6
+          9 30 6
+          20 35 4
+          24 39 4
+          32 47 4
+          16 30 4
+          8 22 4
+          20 50 10
+          24 54 10
+          32 62 10
+          16 47 10
+          8 39 10
+          20 39 5
+          24 43 5
+          32 51 5
+          16 34 5
+          8 26 5
+          32 55 8
+          36 60 8
+          40 64 8
+          48 72 8
+          25 48 8
+          16 25 3
+          16 25 3
+          16 25 3
+          10 19 3
+          16 29 4
+          16 29 4
+          16 28 4
+          8 20 4
+          43 58 5
+          48 63 5
+          48 62 5
+          48 63 5
+          43 58 5
+          48 83 11
+          43 78 11
+          48 83 11
+          48 82 11
+          47 82 11
+          48 83 11
+          43 82 11
+          48 87 11
+          48 86 11
+          47 86 11
+          16 38 5
+          17 40 6
+          16 40 6
+          12 34 5
+          31 71 11
+          32 72 11
+          32 72 11
+          32 76 11
+          26 70 11
+          33 62 8
+          32 61 8
+          32 67 10
+          23 58 10
+          32 47 5
+          32 43 4
+          27 42 5
+          32 47 5
+          32 57 7
+          21 45 7
+          24 48 7
+          32 55 7
+          23 47 7
+          32 57 7
+          16 40 7
+          16 35 7
+          16 35 7
+          16 36 6
+          16 36 6
+          10 34 7
+          16 39 6
+          16 40 7
+          16 40 8
+          32 52 8
+          32 52 8
+          32 55 8
+          32 55 8
+          32 52 8
+          16 39 8
+          16 40 8
+          16 40 8
+          20 46 8
+          24 50 8
+          32 58 8
+          16 46 9
+          8 38 9
+          18 36 6
+          16 35 6
+          16 35 6
+          16 41 6
+          16 41 6
+          16 32 5
+          14 30 5
+          16 39 7
+          21 44 6
+          24 47 6
+          32 55 6
+          10 33 7
+          16 39 7
+          21 47 7
+          24 50 7
+          32 58 7
+          10 33 7
+          32 113 24
+          24 111 26
+          32 119 26
+          32 119 26
+          20 101 24
+          32 113 24
+          32 113 24
+          24 121 27
+          32 129 27
+          32 129 27
+          20 101 24
+          32 113 24
+          48 85 10
+          9 45 10
+          16 53 10
+          48 85 10
+          40 77 10
+          48 85 10
+          32 62 9
+          20 47 9
+          24 53 9
+          32 61 9
+          19 49 9
+          32 62 9
+          48 88 12
+          40 61 6
+          48 69 6
+          64 84 7
+          37 77 12
+          48 88 12
+          48 101 16
+          46 79 10
+          48 81 10
+          48 80 10
+          44 97 16
+          48 100 16
+          32 56 8
+          21 33 4
+          24 36 4
+          32 43 4
+          30 54 8
+          32 56 8
+          32 66 9
+          25 55 9
+          32 63 9
+          32 63 9
+          20 54 9
+          32 66 9
+          32 113 24
+          24 114 25
+          32 122 25
+          32 122 25
+          20 101 24
+          32 120 24
+          32 69 10
+          25 57 10
+          32 65 10
+          32 65 10
+          20 57 10
+          32 69 10
+          32 113 24
+          24 121 27
+          32 129 27
+          32 129 27
+          20 101 24
+          32 120 24
+          16 62 13
+          15 62 14
+          16 63 14
+          16 68 14
+          16 63 14
+          16 62 13
+          16 67 14
+          15 61 14
+          16 62 14
+          16 67 14
+          11 62 14
+          16 67 14
+          16 55 11
+          9 46 10
+          16 53 10
+          16 61 12
+          6 45 11
+          16 55 11
+          16 50 10
+          12 46 10
+          16 51 10
+          11 45 10
+          16 50 10
+          16 43 9
+          12 39 9
+          16 44 9
+          11 38 9
+          16 43 9
+          16 79 16
+          19 76 20
+          16 74 20
+          11 74 16
+          16 79 16
+          32 76 12
+          15 48 9
+          16 49 9
+          16 52 10
+          24 68 12
+          32 76 12
+          32 72 11
+          15 45 8
+          16 46 8
+          16 48 9
+          24 64 11
+          32 72 11
+          16 75 15
+          14 68 18
+          16 70 18
+          8 67 15
+          16 75 15
+          16 34 5
+          12 31 5
+          16 35 5
+          16 34 5
+          8 26 5
+          16 48 11
+          11 43 11
+          16 44 10
+          16 43 10
+          11 42 11
+          16 48 11
+          16 29 4
+          12 28 5
+          16 32 5
+          16 31 5
+          16 25 3
+          10 22 3
+          5 14 3
+          3 12 3
+          22 43 7
+          32 55 7
+          32 53 7
+          32 55 6
+          21 43 6
+          16 28 4
+          8 21 4
+          8 21 4
+          5 16 4
+          16 28 4
+          5 16 4
+          15 25 3
+          16 26 3
+          16 27 4
+          8 19 4
+          16 52 11
+          11 47 11
+          16 52 11
+          32 51 7
+          23 41 7
+          24 42 7
+          32 50 7
+          32 51 7
+          16 29 5
+          7 23 5
+          8 23 5
+          16 30 5
+          9 21 5
+          16 33 6
+          16 39 6
+          16 33 6
+          16 35 6
+          10 29 6
+          16 30 5
+          0 20 6
+          0 19 6
+          2 16 5
+          0 17 6
+          6 19 5
+          16 49 10
+          12 39 8
+          16 43 8
+          16 42 8
+          8 40 10
+          16 49 10
+          10 21 3
+          16 27 3
+          16 28 4
+          6 18 4
+          11 31 6
+          16 36 6
+          16 35 6
+          16 30 5
+          8 22 5
+          10 41 11
+          16 47 11
+          16 41 8
+          9 48 9
+          10 41 11
+          16 47 11
+          16 43 9
+          9 51 10
+          16 37 8
+          16 39 8
+          16 38 8
+          10 30 8
+          16 37 8
+          16 79 18
+          16 79 18
+          16 78 18
+          16 34 5
+          16 33 5
+          16 29 4
+          14 31 5
+          16 31 5
+          16 30 5
+          16 34 6
+          16 33 5
+          16 32 5
+          16 34 6
+          15 32 6
+          16 34 6
+          16 86 19
+          23 81 19
+          24 82 19
+          16 76 19
+          8 78 19
+          16 86 19
+          16 80 16
+          24 83 20
+          24 80 19
+          18 82 20
+          24 85 19
+          32 87 19
+          8 68 16
+          16 80 16
+          48 96 17
+          46 95 17
+          48 98 17
+          48 98 17
+          33 81 17
+          48 96 17
+          16 30 5
+          16 28 4
+          16 27 4
+          11 24 5
+          16 29 5
+          16 27 4
+          16 26 4
+          11 23 5
+          16 77 20
+          11 71 20
+          16 76 20
+          16 90 16
+          8 69 20
+          16 81 20
+          19 36 5
+          16 33 5
+          16 35 5
+          8 27 5
+          16 33 7
+          5 22 7
+          8 25 7
+          2 18 7
+          16 32 7
+          4 21 7
+          16 33 7
+          16 37 7
+          11 41 10
+          16 49 9
+          9 38 10
+          16 48 9
+          10 31 7
+          7 28 7
+          16 37 7
+          16 33 6
+          9 26 6
+          16 34 6
+          9 26 6
+          32 50 7
+          26 49 8
+          32 55 8
+          32 55 8
+          32 53 8
+          26 44 7
+          32 50 7
+          32 50 7
+          32 54 8
+          16 44 8
+          16 43 8
+          16 37 8
+          32 54 8
+          16 50 11
+          10 46 11
+          16 52 11
+          16 52 11
+          8 45 11
+          13 60 14
+          16 50 11
+          16 36 8
+          12 33 8
+          16 34 7
+          16 33 7
+          14 33 8
+          16 36 8
+          32 50 5
+          16 33 5
+          16 34 5
+          32 51 5
+          19 37 5
+          16 34 7
+          16 40 10
+          16 42 8
+          16 39 10
+          12 30 7
+          16 34 7
+          16 36 6
+          30 48 6
+          32 50 6
+          16 36 6
+          16 68 14
+          13 55 14
+          16 59 14
+          12 64 14
+          16 68 14
+          16 44 8
+          14 41 9
+          16 44 9
+          6 34 8
+          32 53 8
+          16 38 8
+          16 36 8
+          32 53 8
+          16 30 5
+          7 23 5
+          8 24 5
+          16 31 5
+          6 20 5
+          14 35 6
+          16 37 6
+          16 36 6
+          16 39 6
+          11 34 6
+          40 66 8
+          48 73 8
+          22 45 8
+          16 54 15
+          13 67 16
+          16 70 16
+          16 72 17
+          8 46 15
+          16 54 15
+          16 54 15
+          13 72 17
+          16 75 17
+          16 77 18
+          8 46 15
+          16 54 15
+          16 34 5
+          24 41 5
+          32 49 5
+          10 28 5
+          16 34 5
+          16 43 8
+          9 32 7
+          8 31 7
+          16 37 7
+          11 38 8
+          16 22 2
+          10 19 3
+          16 26 3
+          5 11 2
+          3 9 2
+          15 26 4
+          16 29 4
+          16 28 4
+          16 28 5
+          12 29 7
+          16 30 6
+          16 30 6
+          6 18 5
+          16 28 5
+          16 50 13
+          12 52 15
+          16 53 14
+          16 54 13
+          16 52 14
+          11 44 13
+          16 51 12
+          16 50 13
+          16 50 13
+          15 52 13
+          16 53 13
+          16 54 12
+          16 50 13
+          6 40 13
+          16 50 11
+          16 50 13
+          16 30 5
+          7 25 6
+          8 23 5
+          16 30 5
+          2 16 5
+          16 34 7
+          15 35 7
+          16 36 7
+          16 36 7
+          16 35 7
+          13 31 7
+          16 34 7
+          16 23 3
+          16 24 3
+          16 23 3
+          15 22 3
+          16 33 5
+          16 32 5
+          16 34 5
+          9 26 5
+          18 33 4
+          16 31 4
+          16 30 4
+          32 47 5
+          17 32 5
+          17 33 5
+          24 41 5
+          32 49 5
+          32 46 5
+          19 33 5
+          16 47 9
+          10 41 9
+          16 47 9
+          16 46 8
+          15 39 7
+          16 40 7
+          16 40 7
+          16 38 7
+          13 42 8
+          16 46 8
+          16 35 6
+          12 32 6
+          16 33 5
+          16 32 5
+          14 32 6
+          16 29 4
+          16 31 5
+          8 23 5
+          20 33 4
+          24 37 4
+          32 45 4
+          16 42 7
+          12 38 7
+          16 42 7
+          16 44 6
+          34 60 6
+          32 60 6
+          32 60 6
+          8 36 6
+          8 33 6
+          27 37 3
+          32 40 3
+          19 27 3
+          32 49 5
+          16 33 5
+          18 35 5
+          24 34 3
+          32 42 3
+          16 28 4
+          9 21 4
+          16 26 3
+          16 27 3
+          16 26 3
+          4 14 3
+          16 39 9
+          12 37 9
+          16 38 8
+          16 37 8
+          11 33 9
+          16 39 9
+          16 44 7
+          7 40 10
+          16 50 10
+          16 50 10
+          16 40 7
+          9 37 7
+          16 30 5
+          6 20 5
+          16 30 5
+          32 55 7
+          22 46 7
+          24 47 7
+          32 53 7
+          21 42 7
+          32 55 7
+          11 25 4
+          16 30 4
+          16 29 4
+          16 31 5
+          8 22 5
+          16 39 9
+          16 28 5
+          16 28 5
+          16 28 5
+          16 41 10
+          14 37 9
+          16 38 9
+          16 39 9
+          16 34 7
+          16 35 7
+          16 34 7
+          11 28 7
+          16 34 7
+          11 24 4
+          16 29 4
+          16 29 4
+          16 28 4
+          16 27 4
+          8 19 4
+          11 31 5
+          16 36 5
+          16 35 5
+          16 35 5
+          8 26 5
+          16 35 6
+          16 37 6
+          16 34 5
+          16 33 5
+          13 31 6
+          16 35 6
+          10 32 8
+          16 38 8
+          16 38 8
+          16 39 9
+          6 29 9
+          24 35 3
+          24 35 3
+          32 43 3
+          16 28 4
+          11 23 4
+          16 47 8
+          10 38 10
+          16 42 9
+          19 48 9
+          16 41 9
+          8 37 8
+          16 47 8
+          16 31 5
+          22 37 5
+          24 39 5
+          32 46 5
+          16 31 5
+          16 28 5
+          11 33 8
+          16 38 8
+          16 37 8
+          6 18 5
+          16 25 3
+          16 25 3
+          16 24 3
+          16 26 4
+          8 18 4
+          16 66 20
+          13 67 22
+          16 70 22
+          16 69 22
+          6 56 20
+          16 66 20
+          15 25 3
+          16 26 3
+          16 24 3
+          10 18 3
+          16 27 2
+          16 28 3
+          16 27 3
+          7 18 2
+          16 24 2
+          80 100 6
+          96 120 9
+          96 123 9
+          96 116 7
+          96 116 6
+          76 96 6
+          80 100 6
+          32 78 16
+          23 69 16
+          32 84 15
+          32 79 16
+          22 45 6
+          24 45 6
+          32 52 6
+          16 40 6
+          13 37 6
+          16 105 23
+          24 85 21
+          24 90 21
+          32 93 21
+          14 103 23
+          16 105 23
+          32 56 9
+          24 44 7
+          32 52 7
+          32 51 7
+          19 43 9
+          32 60 9
+          32 56 9
+          16 25 3
+          16 25 3
+          16 25 3
+          10 19 3
+          16 25 3
+          16 24 3
+          16 25 3
+          14 23 3
+          16 49 12
+          12 39 10
+          16 43 10
+          16 42 10
+          9 42 12
+          16 49 12
+          29 46 6
+          32 50 6
+          32 43 3
+          27 48 5
+          27 50 8
+          24 47 8
+          32 55 8
+          16 41 8
+          9 34 8
+          16 39 7
+          16 39 7
+          2 24 7
+          16 38 7
+          16 31 7
+          14 28 6
+          16 30 6
+          16 31 5
+          16 29 6
+          11 26 7
+          16 32 6
+          16 31 7
+          16 31 6
+          14 30 7
+          16 32 7
+          16 33 6
+          16 31 7
+          8 23 6
+          16 31 5
+          16 31 6
+          16 28 4
+          19 31 4
+          16 28 4
+          10 22 4
+          16 28 4
+          16 28 5
+          14 30 7
+          16 32 7
+          16 31 7
+          6 18 5
+          16 28 5
+          32 60 9
+          32 60 9
+          20 48 9
+          32 60 9
+          32 60 9
+          32 56 7
+          7 39 9
+          16 47 9
+          16 46 9
+          32 56 7
+          32 56 7
+          23 47 7
+          32 56 7
+          16 26 3
+          8 19 3
+          16 27 3
+          16 26 3
+          8 18 3
+          32 78 15
+          23 66 16
+          24 67 16
+          24 70 16
+          32 74 16
+          32 78 15
+          23 69 15
+          32 81 14
+          32 78 15
+          21 37 5
+          16 32 5
+          16 32 5
+          16 35 5
+          10 32 6
+          16 29 4
+          12 25 4
+          16 29 4
+          16 28 4
+          8 20 4
+          10 25 4
+          16 31 4
+          16 30 4
+          7 21 4
+          16 72 15
+          9 60 17
+          16 69 17
+          16 72 15
+          9 62 15
+          16 72 15
+          16 50 12
+          11 45 12
+          16 50 12
+          14 27 4
+          16 29 4
+          16 28 4
+          7 19 4
+          16 29 6
+          9 25 6
+          16 32 6
+          16 31 6
+          6 19 6
+          16 29 6
+          16 39 8
+          16 39 8
+          13 35 8
+          16 39 8
+          32 73 11
+          18 59 11
+          32 72 10
+          32 73 11
+          18 59 11
+          32 72 10
+          32 57 8
+          13 36 7
+          16 39 7
+          16 37 7
+          17 40 8
+          16 41 8
+          17 27 3
+          16 26 3
+          16 26 3
+          9 19 3
+          16 37 6
+          14 36 6
+          16 38 6
+          16 37 6
+          10 31 6
+          16 37 6
+          16 46 9
+          12 51 11
+          16 48 9
+          16 48 9
+          16 47 9
+          11 41 9
+          16 46 9
+          16 28 5
+          18 31 5
+          16 29 5
+          16 28 5
+          14 26 5
+          16 28 5
+          16 50 13
+          12 52 15
+          16 53 14
+          16 54 13
+          16 52 14
+          11 44 13
+          16 51 12
+          16 50 13
+          16 31 5
+          16 30 5
+          16 55 10
+          16 47 9
+          16 49 9
+          16 48 9
+          14 51 10
+          16 52 9
+          16 33 5
+          34 49 5
+          32 47 5
+          32 47 5
+          32 46 5
+          16 33 5
+          11 28 5
+          16 33 5
+          16 31 6
+          13 33 6
+          16 37 6
+          16 36 6
+          7 22 6
+          16 31 6
+          16 33 5
+          13 29 5
+          16 33 5
+          16 33 5
+          9 25 5
+          16 32 5
+          8 24 5
+          16 40 9
+          12 43 12
+          16 45 11
+          16 41 9
+          16 44 11
+          4 28 9
+          16 43 9
+          16 47 11
+          10 41 11
+          16 47 11
+          16 49 12
+          16 49 12
+          11 43 12
+          16 49 12
+          16 49 11
+          10 42 11
+          16 49 11
+          8 51 14
+          16 59 14
+          0 42 14
+          16 59 14
+          16 42 10
+          4 30 10
+          16 55 11
+          25 55 10
+          24 53 10
+          32 61 10
+          16 55 11
+          16 51 10
+          21 48 9
+          16 42 9
+          16 42 9
+          13 48 10
+          16 51 10
+          8 26 5
+          16 34 5
+          16 34 5
+          16 31 5
+          16 29 4
+          7 19 4
+          16 51 13
+          16 47 11
+          16 46 11
+          11 45 13
+          16 51 13
+          32 67 12
+          21 55 12
+          32 67 12
+          16 30 5
+          5 23 6
+          8 23 5
+          2 16 5
+          16 30 5
+          2 16 5
+          16 42 9
+          16 41 8
+          16 49 7
+          12 38 9
+          16 42 9
+          16 26 3
+          16 26 3
+          16 25 3
+          16 25 3
+          16 55 13
+          12 62 15
+          16 63 14
+          16 62 13
+          16 62 14
+          11 49 13
+          16 54 12
+          16 55 13
+          16 29 4
+          16 30 4
+          16 29 4
+          15 28 4
+          16 28 4
+          15 28 4
+          16 29 4
+          32 47 4
+          13 30 5
+          32 45 5
+          16 27 4
+          16 26 4
+          18 30 5
+          16 32 5
+          16 31 5
+          32 52 8
+          32 52 8
+          21 40 8
+          32 52 8
+          17 36 7
+          16 35 7
+          16 34 7
+          16 35 6
+          13 31 5
+          16 33 5
+          4 20 5
+          16 32 5
+          6 25 6
+          16 34 5
+          16 36 8
+          16 35 7
+          16 34 7
+          11 30 8
+          16 36 8
+          144 168 7
+          144 168 7
+          135 159 7
+          144 168 7
+          148 163 5
+          176 192 5
+          168 185 5
+          176 191 5
+          214 231 5
+          16 35 7
+          12 31 6
+          16 32 5
+          16 31 5
+          11 29 7
+          16 34 6
+          15 27 4
+          16 28 4
+          16 27 4
+          16 28 4
+          8 20 4
+          16 32 4
+          16 31 4
+          16 38 7
+          4 26 7
+          16 32 5
+          13 27 4
+          16 30 4
+          16 29 4
+          9 25 5
+          16 30 4
+          16 34 6
+          20 39 6
+          16 36 6
+          14 32 6
+          16 34 6
+          16 60 15
+          11 54 15
+          16 60 15
+          16 33 6
+          25 38 4
+          24 39 5
+          32 46 5
+          16 31 5
+          16 33 6
+          12 29 6
+          16 33 6
+          16 56 12
+          9 53 14
+          16 56 13
+          16 56 13
+          5 45 12
+          16 36 6
+          24 45 6
+          32 52 6
+          15 34 6
+          16 36 6
+          16 36 8
+          16 35 7
+          16 34 7
+          16 36 8
+          13 32 8
+          16 36 8
+          16 30 5
+          2 16 5
+          6 19 5
+          16 40 6
+          9 33 7
+          16 41 7
+          8 32 6
+          16 31 5
+          13 30 5
+          16 33 5
+          7 22 5
+          16 37 8
+          16 43 8
+          16 42 8
+          11 31 8
+          16 37 8
+          32 57 8
+          13 34 7
+          16 39 7
+          16 37 7
+          17 40 8
+          16 41 8
+          16 32 5
+          15 29 4
+          16 31 4
+          16 31 4
+          16 31 4
+          16 32 5
+          8 24 5
+          16 25 3
+          16 24 3
+          16 25 3
+          9 18 3
+          16 29 4
+          16 29 4
+          10 23 4
+          16 39 7
+          14 43 8
+          16 45 8
+          16 44 8
+          11 34 7
+          16 39 7
+          19 47 10
+          32 62 10
+          32 56 6
+          32 62 10
+          16 45 9
+          12 41 9
+          16 46 8
+          15 40 8
+          16 38 7
+          12 41 8
+          32 97 22
+          34 98 20
+          32 96 20
+          32 97 19
+          32 95 20
+          32 98 22
+          21 85 22
+          32 102 20
+          32 97 22
+          16 28 3
+          14 28 4
+          16 30 4
+          16 29 4
+          5 17 3
+          16 35 7
+          16 34 7
+          16 28 4
+          19 31 4
+          16 29 4
+          16 29 4
+          10 22 4
+          3 26 7
+          8 31 7
+          2 22 6
+          16 37 7
+          16 38 6
+          16 30 5
+          12 27 5
+          16 32 5
+          2 16 5
+          16 30 5
+          14 27 5
+          16 30 5
+          16 31 5
+          11 25 5
+          16 31 5
+          2 17 5
+          15 30 5
+          16 31 5
+          16 30 5
+          7 21 5
+          8 22 5
+          16 30 5
+          2 16 5
+          32 52 8
+          12 33 8
+          16 34 7
+          16 33 7
+          16 35 8
+          32 52 8
+          16 37 7
+          16 34 6
+          16 33 6
+          11 31 7
+          16 37 7
+          16 51 10
+          12 47 10
+          16 51 10
+          16 46 8
+          16 50 10
+          16 50 10
+          16 42 8
+          13 43 8
+          16 46 8
+          16 56 10
+          16 78 18
+          16 78 18
+          16 66 14
+          13 53 10
+          16 56 10
+          16 29 4
+          16 36 6
+          16 29 4
+          9 22 4
+          32 65 10
+          17 50 10
+          32 65 10
+          16 23 2
+          19 27 2
+          16 24 2
+          16 23 2
+          13 20 2
+          16 58 11
+          7 49 11
+          16 58 11
+          16 29 5
+          7 22 5
+          8 23 5
+          16 29 5
+          9 21 5
+          16 29 4
+          19 32 4
+          16 29 4
+          16 28 4
+          9 22 4
+          16 45 8
+          11 36 7
+          16 41 7
+          16 39 7
+          10 37 8
+          32 57 7
+          21 46 7
+          32 57 7
+          10 29 5
+          16 35 5
+          16 34 5
+          16 34 5
+          7 25 5
+          31 55 7
+          32 56 7
+          32 55 7
+          16 48 8
+          12 44 8
+          11 42 11
+          16 48 11
+          16 48 11
+          16 46 11
+          10 40 11
+          16 28 3
+          21 40 6
+          24 44 6
+          32 52 6
+          7 19 3
+          16 30 6
+          16 31 6
+          16 30 6
+          11 25 6
+          11 24 4
+          16 29 4
+          16 28 4
+          16 27 4
+          8 19 4
+          16 36 8
+          16 35 7
+          16 34 7
+          11 30 8
+          16 36 8
+          16 28 4
+          16 27 4
+          16 47 9
+          13 44 9
+          16 47 9
+          16 35 7
+          13 33 7
+          16 36 7
+          16 36 7
+          16 35 7
+          9 28 7
+          16 35 7
+          16 29 5
+          10 26 5
+          16 31 5
+          16 29 5
+          12 24 5
+          16 29 5
+          16 34 7
+          5 25 7
+          8 27 7
+          16 34 7
+          2 19 7
+          16 34 7
+          18 53 11
+          16 36 6
+          16 35 6
+          16 33 6
+          12 28 6
+          16 50 10
+          16 50 10
+          16 50 10
+          16 49 10
+          9 43 10
+          16 50 10
+          68 106 14
+          80 119 14
+          72 107 10
+          80 121 14
+          80 119 12
+          65 104 12
+          10 29 5
+          16 35 5
+          16 34 5
+          16 34 5
+          7 25 5
+          16 33 6
+          10 30 7
+          16 36 7
+          16 35 7
+          7 24 6
+          16 61 12
+          9 52 14
+          16 59 14
+          15 30 6
+          16 58 14
+          4 49 12
+          13 27 5
+          32 52 8
+          16 35 8
+          32 52 8
+          32 62 8
+          16 49 9
+          16 31 5
+          16 31 5
+          16 30 5
+          13 27 5
+          16 31 5
+          16 37 5
+          18 39 5
+          16 37 5
+          16 37 5
+          16 36 5
+          13 34 5
+          16 37 5
+          32 74 12
+          39 76 13
+          48 90 15
+          48 90 15
+          17 59 12
+          32 74 12
+          16 52 10
+          16 49 10
+          26 39 4
+          32 45 4
+          32 44 4
+          18 30 4
+          24 37 4
+          32 45 4
+          48 61 4
+          37 50 4
+          16 41 8
+          26 45 7
+          32 53 7
+          32 53 7
+          14 39 8
+          16 41 8
+          16 36 8
+          12 33 8
+          16 34 7
+          16 33 7
+          11 30 8
+          16 36 8
+          16 34 7
+          16 36 7
+          16 35 7
+          11 28 7
+          16 34 7
+          32 61 7
+          25 51 8
+          32 59 8
+          32 59 8
+          32 58 8
+          24 53 7
+          32 61 7
+          32 62 7
+          26 62 10
+          32 68 10
+          32 68 10
+          32 68 10
+          24 53 7
+          32 62 7
+          32 64 8
+          32 68 10
+          32 68 10
+          32 68 10
+          28 59 8
+          32 64 8
+          16 33 7
+          16 39 8
+          16 38 8
+          10 27 7
+          16 33 7
+          32 58 10
+          32 58 10
+          18 44 10
+          32 58 10
+          16 42 10
+          16 26 3
+          16 25 3
+          16 24 3
+          10 18 3
+          15 28 4
+          16 28 4
+          16 28 4
+          16 27 4
+          16 27 4
+          10 21 4
+          16 30 5
+          5 21 5
+          8 24 5
+          2 16 5
+          16 31 5
+          6 20 5
+          11 49 11
+          16 54 11
+          16 53 11
+          16 47 9
+          8 39 9
+          32 63 11
+          40 72 11
+          32 63 11
+          27 60 12
+          40 67 7
+          32 63 11
+          23 54 11
+          32 59 7
+          32 63 11
+          16 26 3
+          11 21 3
+          16 26 3
+          10 20 3
+          16 37 8
+          32 60 11
+          32 60 11
+          16 47 9
+          16 47 9
+          32 59 11
+          6 27 8
+          16 43 8
+          16 42 9
+          16 42 7
+          16 41 9
+          10 37 8
+          16 43 8
+          10 30 7
+          16 38 7
+          16 38 7
+          16 37 7
+          8 29 7
+          16 48 9
+          13 44 10
+          16 49 10
+          8 40 9
+          16 48 9
+          16 23 2
+          16 27 3
+          16 26 3
+          10 17 2
+          16 28 3
+          10 23 3
+          16 29 3
+          16 28 3
+          7 19 3
+          16 26 3
+          10 21 3
+          16 27 3
+          16 26 3
+          7 17 3
+          16 42 9
+          14 41 9
+          16 44 9
+          4 30 9
+          16 42 9
+          16 54 15
+          12 53 17
+          16 54 16
+          16 54 16
+          9 47 15
+          16 57 15
+          16 38 9
+          12 36 9
+          16 39 9
+          10 32 9
+          16 38 9
+          32 69 11
+          85 122 13
+          72 111 13
+          64 102 11
+          80 118 13
+          29 66 11
+          32 68 9
+          32 69 11
+          32 87 16
+          64 115 17
+          64 115 17
+          56 100 12
+          56 100 12
+          64 114 17
+          32 87 16
+          29 84 16
+          32 76 11
+          32 87 16
+          16 34 7
+          16 40 10
+          16 42 8
+          16 39 10
+          12 30 7
+          16 34 7
+          16 35 8
+          21 46 9
+          24 49 9
+          32 56 9
+          16 35 8
+          19 32 4
+          16 29 4
+          16 28 4
+          16 27 4
+          15 26 4
+          40 105 25
+          32 102 23
+          48 112 25
+          16 32 7
+          14 36 8
+          16 35 7
+          14 30 7
+          16 32 7
+          16 46 10
+          16 41 10
+          16 41 10
+          10 40 10
+          16 46 10
+          13 35 6
+          16 35 6
+          16 34 6
+          16 34 6
+          10 26 5
+          16 32 5
+          16 31 5
+          16 30 5
+          7 21 5
+          16 30 6
+          15 31 6
+          16 32 6
+          16 32 6
+          16 31 6
+          16 30 6
+          16 63 17
+          15 70 19
+          16 71 19
+          16 70 19
+          12 59 17
+          16 63 17
+          16 55 11
+          14 47 10
+          16 49 10
+          16 57 12
+          7 46 11
+          16 55 11
+          32 59 9
+          5 32 9
+          32 61 8
+          23 47 9
+          32 58 8
+          16 36 8
+          15 37 8
+          16 37 8
+          16 36 8
+          11 31 8
+          16 36 8
+          16 34 5
+          20 39 5
+          24 43 5
+          32 51 5
+          8 26 5
+          16 34 5
+          10 28 6
+          16 34 6
+          16 34 6
+          16 29 4
+          5 18 4
+          16 47 10
+          24 66 12
+          32 73 12
+          16 49 10
+          10 41 10
+          16 47 10
+          16 36 6
+          24 45 7
+          32 53 7
+          10 30 6
+          16 36 6
+          16 34 5
+          17 35 5
+          16 34 5
+          16 33 5
+          13 31 5
+          16 34 5
+          16 35 6
+          16 33 5
+          16 32 5
+          16 35 6
+          11 29 6
+          16 35 6
+          32 104 18
+          28 99 18
+          32 104 18
+          32 108 18
+          23 94 18
+          32 108 18
+          32 104 18
+          32 49 6
+          26 44 6
+          24 41 6
+          32 48 6
+          32 49 6
+          16 32 6
+          32 49 6
+          128 165 10
+          128 165 11
+          144 181 11
+          119 156 10
+          128 165 10
+          32 45 5
+          16 31 5
+          16 29 5
+          18 30 5
+          32 45 5
+          16 35 6
+          12 32 6
+          16 33 5
+          16 32 5
+          14 32 6
+          16 35 6
+          16 30 4
+          16 30 4
+          16 30 4
+          10 24 4
+          16 32 5
+          16 36 5
+          16 32 5
+          16 32 5
+          10 26 5
+          16 31 4
+          16 30 4
+          14 51 14
+          16 52 14
+          16 38 6
+          5 34 8
+          8 37 8
+          5 32 8
+          16 44 8
+          2 23 6
+          10 28 5
+          16 35 5
+          16 34 5
+          16 34 5
+          7 24 5
+          16 80 16
+          19 79 20
+          16 73 19
+          16 81 20
+          16 83 19
+          16 72 19
+          8 68 16
+          16 80 16
+          16 86 19
+          23 81 19
+          24 82 19
+          32 90 19
+          8 78 19
+          16 86 19
+          16 80 16
+          19 79 20
+          16 73 19
+          16 81 20
+          16 83 19
+          16 72 19
+          8 68 16
+          16 80 16
+          16 81 16
+          8 69 16
+          16 81 16
+          29 49 6
+          32 52 6
+          32 52 6
+          32 51 6
+          16 43 7
+          11 38 7
+          13 22 3
+          16 25 3
+          16 24 3
+          16 25 3
+          9 18 3
+          16 64 15
+          16 55 15
+          24 69 15
+          16 54 15
+          13 61 15
+          16 64 15
+          32 51 5
+          18 39 5
+          16 37 5
+          16 36 5
+          32 51 5
+          17 35 5
+          16 35 5
+          0 32 12
+          14 45 11
+          16 49 11
+          0 32 11
+          16 53 10
+          16 49 11
+          0 32 12
+          10 25 4
+          16 31 4
+          16 30 4
+          16 35 6
+          11 30 6
+          32 62 7
+          24 48 7
+          16 39 7
+          32 62 7
+          17 47 7
+          32 62 7
+          24 40 5
+          32 48 5
+          16 34 5
+          10 28 5
+          32 44 3
+          20 38 5
+          24 42 5
+          32 49 5
+          32 43 3
+          23 35 3
+          20 39 6
+          24 43 6
+          32 50 6
+          16 37 6
+          8 29 6
+          16 42 10
+          16 42 9
+          16 41 9
+          11 36 10
+          16 35 6
+          16 32 6
+          16 31 6
+          16 35 6
+          14 32 6
+          16 35 6
+          16 30 5
+          0 19 6
+          0 19 6
+          2 16 5
+          0 17 6
+          16 32 5
+          6 19 5
+          16 30 5
+          16 60 13
+          12 56 13
+          16 60 13
+          16 37 7
+          14 33 6
+          16 36 6
+          16 37 7
+          10 29 7
+          16 37 7
+          16 36 6
+          13 31 5
+          16 34 5
+          16 34 5
+          14 34 6
+          16 36 6
+          16 43 11
+          16 41 10
+          16 40 10
+          11 37 11
+          16 43 11
+          32 58 8
+          24 54 8
+          19 46 8
+          24 56 8
+          32 62 8
+          32 58 8
+          22 48 8
+          20 46 8
+          32 60 8
+          32 58 8
+          11 20 3
+          16 25 3
+          48 57 3
+          16 26 3
+          12 22 3
+          32 54 7
+          30 53 7
+          32 54 7
+          32 53 7
+          22 44 7
+          32 54 7
+          12 26 4
+          16 30 4
+          16 29 4
+          16 29 4
+          8 21 4
+          16 38 6
+          10 37 8
+          16 44 8
+          9 31 6
+          16 37 7
+          16 36 7
+          32 51 6
+          16 33 5
+          16 32 5
+          18 36 6
+          32 51 6
+          16 45 7
+          5 33 7
+          8 36 7
+          2 27 8
+          16 43 7
+          6 35 7
+          16 40 7
+          12 37 6
+          16 38 5
+          16 37 5
+          11 34 7
+          16 40 6
+          16 42 7
+          13 39 6
+          16 42 6
+          14 40 7
+          16 42 6
+          16 35 7
+          12 34 8
+          16 38 8
+          16 37 8
+          11 29 7
+          16 35 7
+          16 34 5
+          16 34 5
+          16 34 5
+          16 39 9
+          14 37 9
+          16 39 9
+          11 32 7
+          16 38 9
+          15 38 9
+          16 39 9
+          16 33 5
+          13 36 7
+          16 40 7
+          9 30 6
+          9 26 5
+          16 27 3
+          11 21 3
+          16 26 3
+          16 25 3
+          12 23 3
+          16 27 3
+          16 37 6
+          3 29 7
+          8 31 6
+          3 25 8
+          16 38 6
+          3 24 6
+          3 21 6
+          16 34 6
+          16 33 6
+          16 62 13
+          16 56 12
+          16 56 12
+          16 58 12
+          16 55 12
+          7 53 13
+          16 55 11
+          16 62 13
+          16 67 15
+          31 95 23
+          32 96 23
+          32 93 19
+          32 100 24
+          11 62 15
+          16 69 14
+          16 67 15
+          32 78 14
+          23 69 14
+          32 78 14
+          16 38 6
+          16 34 5
+          16 33 5
+          16 38 6
+          16 38 6
+          14 36 6
+          16 38 6
+          64 87 6
+          54 77 6
+          64 87 6
+          16 35 7
+          12 32 7
+          16 33 6
+          16 32 6
+          11 29 7
+          16 35 7
+          16 43 8
+          25 47 7
+          32 55 7
+          32 53 7
+          14 39 8
+          16 43 8
+          16 32 6
+          16 30 5
+          16 33 5
+          16 29 5
+          16 32 6
+          11 26 6
+          16 35 6
+          16 35 6
+          32 53 8
+          24 43 7
+          24 49 7
+          32 50 7
+          19 39 8
+          32 59 8
+          32 53 8
+          16 38 7
+          16 38 7
+          16 68 12
+          16 57 10
+          16 56 10
+          16 56 10
+          16 68 12
+          24 64 13
+          16 68 12
+          10 30 6
+          16 36 6
+          16 41 6
+          16 35 6
+          7 26 6
+          24 33 3
+          32 41 3
+          16 26 3
+          11 21 3
+          16 80 16
+          24 83 20
+          24 80 19
+          18 82 20
+          24 85 19
+          32 87 19
+          8 68 16
+          16 80 16
+          16 47 10
+          16 42 10
+          16 41 10
+          10 41 10
+          16 47 10
+          14 28 4
+          16 30 4
+          16 29 4
+          16 28 4
+          11 22 4
+          32 66 11
+          32 66 11
+          21 55 11
+          32 66 11
+          16 27 3
+          14 33 6
+          16 36 6
+          16 36 6
+          8 19 3
+          16 69 13
+          24 66 13
+          32 74 13
+          16 69 13
+          10 60 13
+          16 69 13
+          13 22 3
+          16 25 3
+          16 24 3
+          16 25 3
+          8 17 3
+          0 12 4
+          0 11 4
+          0 11 4
+          0 12 4
+          16 30 5
+          15 31 5
+          16 31 5
+          16 31 5
+          16 30 5
+          10 24 5
+          16 30 5
+          16 52 9
+          19 46 8
+          24 51 8
+          32 59 8
+          9 43 9
+          16 52 9
+          16 40 6
+          20 45 6
+          16 41 6
+          14 28 4
+          16 40 6
+          16 40 6
+          16 40 6
+          16 41 10
+          12 39 10
+          16 40 9
+          16 39 9
+          11 35 10
+          16 41 10
+          16 33 6
+          32 45 4
+          32 45 4
+          32 45 4
+          16 33 6
+          13 30 6
+          16 33 6
+          16 33 6
+          16 47 10
+          16 42 10
+          16 41 10
+          9 40 10
+          16 47 10
+          19 39 6
+          16 36 6
+          16 35 6
+          16 36 6
+          9 29 6
+          32 67 11
+          16 48 9
+          16 46 9
+          18 52 11
+          32 67 11
+          32 57 8
+          22 44 8
+          24 46 8
+          16 40 8
+          24 49 8
+          32 54 8
+          25 50 8
+          23 48 8
+          32 59 8
+          32 57 8
+          END_OF_FILE
+          base64 -d > functions.txt.gz <<'END_OF_FILE'
+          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
+          END_OF_FILE
+          gunzip functions.txt.gz
+          echo "c903e24d961b3c6265a5e0cd5359d0dbafc72273c1daf5640926709ebba2f58a  functions.txt" | sha256sum -c
+      - name: time all versions on this machine
+        env:
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          cd kit
+          gcc -O2 -w -o fun fun.c -lm
+          gcc -O2 -w -o timer timer.c -lm
+          python3 time_fun.py 15 "$MACHINE"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: machine-${{ matrix.machine }}
+          path: kit/out
+          if-no-files-found: ignore
+          retention-days: 10
+  collect:
+    needs: time
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: machine-*
+          path: all
+      - name: keep the two best runs of each CPU
+        run: |
+          cat > collect.py <<'END_OF_FILE'
+          # keeps the two best runs of every CPU type and writes a small table
+          import json, glob, os, shutil
+          R = {}
+          for f in glob.glob('all/*/cpu.json'):
+              d = json.load(open(f)); R.setdefault((d['vendor_id'], d['model name'], d['cpu family'], d['model']), []).append((d['timed'], os.path.dirname(f), d))
+          rows = ['| CPU | family, model | machines | timed versions |', '| --- | --- | --- | --- |']; os.makedirs('final', exist_ok=True)
+          for k, v in sorted(R.items()):
+              v.sort(key=lambda x: -x[0]); rows.append('| %s | %s, %s | %d | %d of %d |' % (k[1], k[2], k[3], len(v), v[0][0], v[0][2]['versions']))
+              for n, (_, p, _) in enumerate(v[:2]): shutil.copytree(p, 'final/%s_%s_%s_run%d' % ('amd' if 'AMD' in k[0] else 'intel', k[2], k[3], n + 1))
+          rows.append(''); rows.append('Zen 5 (family 26) is in this run.' if any(k[2] == '26' for k in R) else 'There was no Zen 5 machine (family 26) in this run. Please press "Run workflow" once more.')
+          open('final/summary.md', 'w').write('\n'.join(rows) + '\n'); print('\n'.join(rows))
+          if os.environ.get('GITHUB_STEP_SUMMARY'): open(os.environ['GITHUB_STEP_SUMMARY'], 'a').write('\n'.join(rows) + '\n')
+          END_OF_FILE
+          python3 collect.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: function_timings
+          path: final
+          retention-days: 90
