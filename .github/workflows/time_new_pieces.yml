@@ -1,0 +1,219 @@
+# Times about 200,000 new pieces of machine code (real loops and straight code) on the different CPUs of GitHub's free machines.
+# How to use: upload this file AND new_pieces.txt.xz into the folder .github/workflows of your public repository (both in one step).
+# Then open "Actions", choose "time new pieces" on the left, press "Run workflow". When it is finished, the run shows a file named "new_timings" at the bottom.
+# The pieces were compiled from functions of the public collection AnghaBench (github.com/brenocfg/AnghaBench).
+name: time new pieces
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  time:
+    name: machine ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v7
+      - name: write the programs
+        run: |
+          mkdir -p kit
+          cp .github/workflows/new_pieces.txt.xz kit/
+          cd kit
+          cat > timer.c <<'END_OF_FILE'
+          // Times short pieces of x86-64 machine code on the CPU this program runs on. No special counters needed.
+          // Two kinds of pieces. Kind 0: straight code, copied many times in a row. Kind 1: a real loop with its own backward jump, placed at the same position inside a 64-byte line as in the compiled program.
+          // Idea: run it for u and for 2u rounds; the difference divided by u is the cost of one round.
+          // Clock ticks are turned into real CPU cycles with a chain of 1-cycle additions that is timed next to every sample.
+          // Noise only makes code slower, so the fastest of many samples is used.
+          // Quiet check: a row of empty instructions (nop) is timed next to every sample. If even its fastest run is slower than this CPU can do, another user shares the core, and the result is dropped.
+          // Coarse clocks: on some AMD CPUs the clock moves in steps of about 35 ticks. The size of the step is measured first, and every sample is made long enough for it.
+          // Memory: every page that the piece touches gets its own 4 KB of memory, as in a normal program. The number of rounds is lowered until at most 7 pages are touched, so all data stays in the first cache.
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <signal.h>
+          #include <setjmp.h>
+          #include <errno.h>
+          #include <sys/mman.h>
+          #include <sys/time.h>
+          #include <unistd.h>
+          #include <math.h>
+          #include <x86intrin.h>
+          #define CODE (1 << 18)
+          #define TRY 24           // rounds tried at most
+          typedef void (*fn)(void);
+          static uint8_t *data; static uint8_t *buf[6]; static int faults, npages; static uint64_t pages[60000]; static sigjmp_buf out; static volatile int running; static int avx;
+          static uint32_t V(int i) { return 0x10000000u + i * 0x01000000u + i * 0x100u; }     // each register points to its own place
+          static void fill1(uint64_t a) { uint64_t *p = (uint64_t *)a; for (int i = 0; i < 512; i++) p[i] = 0x24000A40u; }
+          static void refill(void) { for (int i = 0; i < npages; i++) fill1(pages[i]); }
+          static void forget(void) { for (int i = 0; i < npages; i++) munmap((void *)pages[i], 4096); npages = 0; }
+
+          static void on_fault(int sig, siginfo_t *si, void *ctx) {
+              if (sig == SIGALRM) { if (running) siglongjmp(out, 9); return; }
+              if (!running) _exit(3);
+              if (sig != SIGSEGV) siglongjmp(out, sig == SIGFPE ? 2 : sig == SIGILL ? 3 : 4);
+              uint64_t a = (uint64_t)si->si_addr & ~4095ull; if (si->si_code == SI_KERNEL || a < 65536 || a >= (1ull << 47) - 4096) siglongjmp(out, 5);
+              if (a + 4096 > (uint64_t)data && a < (uint64_t)data + 4096 + 6 * CODE) siglongjmp(out, 6);
+              if (++faults > 400 || npages >= 60000) siglongjmp(out, 7);
+              void *m = mmap((void *)a, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+              if (m != (void *)a) { if (m != MAP_FAILED) munmap(m, 4096); siglongjmp(out, 8); }
+              fill1(a);
+              pages[npages++] = a;
+          }
+          static uint8_t *rip(uint8_t *p, const uint8_t *op, int n, int slot, int after) { memcpy(p, op, n); int32_t d = (int32_t)((data + slot) - (p + n + 4 + after)); memcpy(p + n, &d, 4); return p + n + 4; }
+          #define B(...) do { uint8_t t_[] = {__VA_ARGS__}; memcpy(p, t_, sizeof t_); p += sizeof t_; } while (0)
+          #ifndef U0
+          #define U0 500           // instructions in the short version of a piece (the long version has twice as many)
+          #define R0 24            // repeats inside one sample, at least
+          #define ROW 8            // samples of one version in a row
+          #endif
+          static int off = -1, reg; static long long add0, add1;      // off >= 0: the piece is a loop, off is its position inside a 64-byte line. Register reg starts with add0 + add1 * rounds, so that the loop stops after the wanted number of rounds (reg above 15: only 32 bits)
+          static fn build(int k, const uint8_t *code, int len, int u, int reps) {      // u copies of the piece, reps times in one sample; slots in the data page: 0 stack pointer, 8 counter, 16 start, 24 end, 64 vector value
+              uint8_t *p = buf[k]; uint32_t r = reps; B(0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57);
+              p = rip(p, (uint8_t[]){0x48, 0x89, 0x25}, 3, 0, 0); p = rip(p, (uint8_t[]){0xC7, 0x05}, 2, 8, 4); memcpy(p, &r, 4); p += 4;
+              B(0x0F, 0xAE, 0xE8, 0x0F, 0x31); p = rip(p, (uint8_t[]){0x89, 0x05}, 2, 16, 0); uint8_t *loop = p;
+              if (avx) B(0xC5, 0xF8, 0x77);
+              for (int i = 0; i < 16; i++) { if (i > 7) *p++ = 0x44; *p++ = 0x0F; *p++ = 0x28; *p++ = 0x05 | (i & 7) << 3; int32_t d = (int32_t)((data + 64) - (p + 4)); memcpy(p, &d, 4); p += 4; }
+              for (int i = 0; i < 16; i++) { if (i > 7) *p++ = 0x41; *p++ = 0xB8 | (i & 7); uint32_t v = V(i); memcpy(p, &v, 4); p += 4; }
+              B(0x31, 0xC0, 0xB8, 0, 0, 0, 0x10); /* flags set, rax = V(0) */ B(0x0F, 0xAE, 0xE8);
+              if (off >= 0) { int64_t v = add0 + add1 * u; if (reg > 15) v = (uint32_t)v; *p++ = reg & 8 ? 0x49 : 0x48; *p++ = 0xB8 | (reg & 7); memcpy(p, &v, 8); p += 8; while ((p - buf[k]) % 64 != off) *p++ = 0x90; memcpy(p, code, len); p += len; }
+              else for (int i = 0; i < u; i++) { memcpy(p, code, len); p += len; }
+              B(0x0F, 0xAE, 0xE8); p = rip(p, (uint8_t[]){0xFF, 0x0D}, 2, 8, 0); B(0x0F, 0x85); int32_t d = (int32_t)(loop - (p + 4)); memcpy(p, &d, 4); p += 4;
+              B(0x0F, 0xAE, 0xE8, 0x0F, 0x31); p = rip(p, (uint8_t[]){0x89, 0x05}, 2, 24, 0); p = rip(p, (uint8_t[]){0x48, 0x8B, 0x25}, 3, 0, 0); if (avx) B(0xC5, 0xF8, 0x77);
+              B(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xFC, 0xC3); return (fn)buf[k];
+          }
+          static void bell(int ms) { struct itimerval t = {{0, 0}, {ms / 1000, ms % 1000 * 1000}}; setitimer(ITIMER_REAL, &t, 0); }      // stops a loop that never ends
+          static double fake;      // only for testing: pretends that the clock is coarse
+          static uint32_t rough(uint32_t x) { return fake > 0 ? (uint32_t)(floor(x / fake) * fake) : x; }
+          static double go(fn f) { f(); return (double)(uint32_t)(rough(*(uint32_t *)(data + 24)) - rough(*(uint32_t *)(data + 16))); }
+          static double clock_step(void) {      // size of one step of the clock in ticks
+              static uint8_t seen[401]; int n = 0, c = 0;
+              for (int i = 0; i < 100000; i++) { _mm_lfence(); uint32_t a = rough((uint32_t)__rdtsc()); _mm_lfence(); for (volatile int k = i % 97; k > 0; k--); _mm_lfence(); uint32_t d = rough((uint32_t)__rdtsc()) - a; if (d < 400) seen[d] = 1; }
+              for (int d = 100; d < 400; d++) if (seen[d]) { n++; if (!seen[d - 1]) c++; }
+              return n > 90 ? 300. / n : 300. / (c > 0 ? c : 1);
+          }
+
+          int main(int argc, char **argv) {     // stdin: lines "id kind n_instructions position register A S hex"; stdout: "id status cycles spread pages" (status 0 good, 1 not quiet, others: the piece cannot run alone)
+              __builtin_cpu_init(); avx = __builtin_cpu_supports("avx"); static uint8_t alt[1 << 16]; stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt}; sigaltstack(&ss, 0);
+              struct sigaction sa = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER}; int sg[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGALRM}; for (int i = 0; i < 6; i++) sigaction(sg[i], &sa, 0);
+              data = mmap((void *)0x60000000, 4096 + 6 * CODE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0); if (data != (void *)0x60000000) { fprintf(stderr, "no memory at the fixed place\n"); return 1; } for (int k = 0; k < 6; k++) buf[k] = data + 4096 + k * CODE;
+              uint32_t vec[4] = {0x3F800000, 0x3FF00000, 0x3F800000, 0x3FF00000};   // 1.0 as float and as double: values stay normal
+              memcpy(data + 64, vec, 16); _mm_setcsr(0x9FC0);
+              uint8_t add[] = {0x48, 0x01, 0xD8}, nop[] = {0x0F, 0x1F, 0x40, 0}; fn c1, c2, n1, n2; int Rc = 40, Rn = 16; if (getenv("FAKE_STEP")) fake = atof(getenv("FAKE_STEP")); double step = clock_step(), L = 200 * step;      // a sample difference must be at least 200 steps long
+              double m0[4]; for (int round = 0; round < 2; round++) {      // first round: short samples, to choose the number of repeats; second round: the real one
+                  mprotect(buf[0], 4 * CODE, PROT_READ | PROT_WRITE); c1 = build(0, add, 3, 100, Rc); c2 = build(1, add, 3, 200, Rc); n1 = build(2, nop, 4, 500, Rn); n2 = build(3, nop, 4, 1000, Rn); mprotect(buf[0], 4 * CODE, PROT_READ | PROT_EXEC);
+                  for (int k = 0; k < 4; k++) m0[k] = 1e18; for (int i = 0; i < (round ? 20 + 980 * 40 / (Rc > Rn ? Rc : Rn) : 150); i++) { fn f[] = {c1, c2, n1, n2}; for (int k = 0; k < 4; k++) for (int q = 0; q < 4; q++) { double t = go(f[k]); if (i > 20 && t < m0[k]) m0[k] = t; } }
+                  if (!round) { double dc = m0[1] - m0[0], dn = m0[3] - m0[2]; Rc = 40 * (int)ceil(L / (dc > 40 ? dc : 40)); Rn = 16 * (int)ceil(L / (dn > 40 ? dn : 40)); }
+              }
+              double best = (m0[3] - m0[2]) / (Rn * 500.) / ((m0[1] - m0[0]) / (Rc * 100.)); fprintf(stderr, "clock step %.1f, ticks per cycle %.4f, empty instructions per cycle %.2f\n", step, (m0[1] - m0[0]) / (Rc * 100.), 1 / best); if (argc > 1) best = 1 / atof(argv[1]);
+              static char line[8192], hex[4096]; int id, n, kind, o1, r1; long long a0, a1;
+              while (fgets(line, sizeof line, stdin)) {
+                  off = -1; if (sscanf(line, "%d %d %d %d %d %lld %lld %4095s", &id, &kind, &n, &o1, &r1, &a0, &a1, hex) != 8) continue; int len = strlen(hex) / 2; uint8_t code[2048]; for (int i = 0; i < len; i++) { unsigned v; sscanf(hex + 2 * i, "%2x", &v); code[i] = v; }
+                  if (kind) { off = o1; reg = r1; add0 = a0; add1 = a1; } int u = kind ? 200 : U0 / n / 4 * 4; if (u < 8) u = 8; fn f1, f2; int Rp = R0; volatile int uu = u;
+                  faults = 0; int st = sigsetjmp(out, 1);
+                  if (!st) { for (int again = 0; again < 6; again++) {      // too much memory: fewer rounds
+                          running = 0; forget(); faults = 0; u = uu; mprotect(buf[4], 2 * CODE, PROT_READ | PROT_WRITE); f1 = build(4, code, len, u, R0); f2 = build(5, code, len, 2 * u, R0); mprotect(buf[4], 2 * CODE, PROT_READ | PROT_EXEC); running = 1; bell(300); go(f2);
+                          int low = kind ? 16 : 8; if (npages <= 7 || u <= low) break; int v = u * 6 / npages; if (v >= u) v = u / 2; uu = v < low ? low : v; }
+                      bell(0); refill(); go(f2); refill(); go(f1); refill(); go(f2); double q1 = 1e18, q2 = 1e18; for (int i = 0; i < 3; i++) { double v; refill(); v = go(f1); if (v < q1) q1 = v; refill(); v = go(f2); if (v < q2) q2 = v; }
+                      Rp = R0 * (int)ceil(L / (q2 - q1 > 40 ? q2 - q1 : 40)); if (Rp > R0) { mprotect(buf[4], 2 * CODE, PROT_READ | PROT_WRITE); build(4, code, len, u, Rp); build(5, code, len, 2 * u, Rp); mprotect(buf[4], 2 * CODE, PROT_READ | PROT_EXEC); refill(); go(f2); refill(); go(f1); }
+                      fn f[] = {c1, c2, n1, n2, f1, f2}; double m[2][6], e[2] = {0}, t = 1, w = 9; int good = 0; for (int k = 0; k < 12; k++) m[k / 6][k % 6] = 1e18;
+                      for (int i = 0; i < TRY && !good; i++) {
+                          for (int q = 0; q < 3; q++) for (int k = 0; k < 4; k++) { double v = go(f[k]); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          for (int k = 4; k < 6; k++) for (int q = 0; q < ROW; q++) { refill(); double v = go(f[k]); if (v < m[i & 1][k]) m[i & 1][k] = v; }
+                          if (i < 3 || i % 2 == 0) continue;                          // odd and even rounds give two separate estimates that must agree
+                          double a[6]; for (int k = 0; k < 6; k++) a[k] = m[0][k] < m[1][k] ? m[0][k] : m[1][k]; t = (a[1] - a[0]) / (Rc * 100.); w = (a[3] - a[2]) / (Rn * 500.) / t;
+                          for (int h = 0; h < 2; h++) e[h] = (m[h][5] - m[h][4]) / (Rp * (double)u) / t; double d = e[0] > e[1] ? e[0] - e[1] : e[1] - e[0]; good = w < 1.04 * best && w > .96 * best && d < .005 + .01 * e[0]; }
+                      running = 0; double v = ((m[0][5] < m[1][5] ? m[0][5] : m[1][5]) - (m[0][4] < m[1][4] ? m[0][4] : m[1][4])) / (Rp * (double)u) / t; printf("%d %d %.4f %.4f %d\n", id, good ? 0 : 1, v, e[0] > e[1] ? e[0] - e[1] : e[1] - e[0], npages);
+                  } else { bell(0); running = 0; _mm_setcsr(0x9FC0); printf("%d %d 0 0 0\n", id, st); }
+                  fflush(stdout); forget();
+              }
+              return 0;
+          }
+          END_OF_FILE
+          cat > time_new.py <<'END_OF_FILE'
+          # times all pieces on this CPU. A timing counts only when two separate passes agree
+          import subprocess, json, gzip, os, time, sys, lzma, hashlib
+          T0 = time.time(); MIN = float(sys.argv[1]); JOB = int(sys.argv[2]); info = {}; log = []; os.makedirs('out', exist_ok=True)
+          for l in open('/proc/cpuinfo'):
+              if ':' in l: k, v = l.split(':', 1); info.setdefault(k.strip(), v.strip())
+          cpu = {k: info.get(k, '') for k in ('vendor_id', 'model name', 'cpu family', 'model', 'stepping')}; print('machine', JOB, cpu, flush=True)
+          raw = lzma.open('new_pieces.txt.xz').read(); P = raw.decode().split('\n')[:-1]; print(len(P), 'pieces, fingerprint', hashlib.sha256(raw).hexdigest(), flush=True)
+          W = sorted(float(subprocess.run(['./timer'], input='', capture_output=True, text=True).stderr.split()[-1]) for _ in range(40))[-3]; print('empty instructions per cycle:', W, flush=True)
+          def timer(todo):                                              # [(number, line)] -> {number: (status, cycles, pages)}
+              out, note, q = {}, '', list(todo)
+              while q:                                                  # if a piece stops the program, skip it and start again
+                  p = subprocess.run(['./timer', str(W)], input='\n'.join('%d %s' % x for x in q) + '\n', capture_output=True, text=True); note = p.stderr.strip() or note; done = 0
+                  for l in p.stdout.splitlines():
+                      a = l.split()
+                      if len(a) == 5: out[int(a[0])] = (int(a[1]), float(a[2]), int(a[4])); done += 1
+                  if done < len(q): out[q[done][0]] = (9, 0., 0)
+                  q = q[done + 1:]
+              return out, note
+          queue, now, got, runs, res, pages, r, bad = [(j, l[2:]) for j, l in enumerate(P)][::-1], [], {}, {}, {}, {}, 0, 0
+          while time.time() - T0 < 60 * MIN:                            # keeps up to 6000 pieces in work, times them again and again until two timings agree, then takes new ones
+              while queue and len(now) < 6000: now.append(queue.pop())
+              if not now: break
+              o, note = timer(now); keep = []; r += 1; quiet = 0
+              for x in now:
+                  st, c, pg = o.get(x[0], (9, 0., 0)); g = got.setdefault(x[0], []); runs[x[0]] = runs.get(x[0], 0) + 1; pages[x[0]] = pg
+                  if st > 1: res[x[0]] = -st; continue                   # cannot run alone on this CPU
+                  if st == 0 and c > 0: g.append(c); g.sort(); quiet += 1
+                  if len(g) > 1 and g[1] - g[0] <= max(.02 * g[0], .01): res[x[0]] = (g[0] + g[1]) / 2
+                  elif len(g) < 8 and runs[x[0]] < 40: keep.append(x)
+              if r in (1, 2) or r % 10 == 0: log.append('round %d: %d of %d quiet, %d finished, %d waiting, %.0f s | %s' % (r, quiet, len(now), sum(v > 0 for v in res.values()), len(queue) + len(keep), time.time() - T0, note)); print(log[-1], flush=True)
+              bad = bad + 1 if quiet < .05 * len(now) else 0; now = keep
+              if bad >= 12 and len(res) < 2000: print('this machine is too busy, stopping early', flush=True); break
+          with gzip.open('out/timings.txt.gz', 'wt') as f: f.writelines('%.4f %d\n' % (res.get(j, 0), pages.get(j, 0)) for j in range(len(P)))      # one line for each piece: cycles per round (0 = no steady timing, below 0 = cannot run alone) and pages touched
+          good = sum(c > 0 for c in res.values()); json.dump(dict(cpu, width=W, pieces=len(P), timed=good, log=log, fingerprint=hashlib.sha256(raw).hexdigest(), minutes=(time.time() - T0) / 60), open('out/cpu.json', 'w')); print('%d of %d pieces timed in %.1f minutes' % (good, len(P), (time.time() - T0) / 60))
+          END_OF_FILE
+      - name: time all pieces on this machine
+        env:
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          cd kit
+          gcc -O2 -w -o timer timer.c -lm
+          python3 time_new.py 35 "$MACHINE"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: machine-${{ matrix.machine }}
+          path: kit/out
+          if-no-files-found: ignore
+          retention-days: 10
+  collect:
+    needs: time
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: machine-*
+          path: all
+      - name: keep the two best runs of each CPU
+        run: |
+          cat > collect.py <<'END_OF_FILE'
+          # keeps the two best runs of every CPU type and writes a small table
+          import json, glob, os, shutil
+          R = {}
+          for f in glob.glob('all/*/cpu.json'):
+              d = json.load(open(f)); R.setdefault((d['vendor_id'], d['cpu family'], d['model'], d['model name']), []).append((d['timed'], os.path.dirname(f), d))
+          rows = ['| CPU | family, model | machines | timed pieces |', '| --- | --- | --- | --- |']; os.makedirs('final', exist_ok=True); number = 0
+          for k, v in sorted(R.items()):
+              v.sort(key=lambda x: -x[0]); rows.append('| %s | %s, %s | %d | %d of %d |' % (k[3], k[1], k[2], len(v), v[0][0], v[0][2]['pieces']))
+              for t, p, _ in v[:2]: number += 1; shutil.copytree(p, 'final/%02d_%s_family%s_model%s' % (number, 'amd' if 'AMD' in k[0] else 'intel', k[1], k[2]))
+          rows.append(''); rows.append('Zen 5 (family 26) is in this run.' if any(k[1] == '26' for k in R) else 'There was no Zen 5 machine (family 26) in this run. Please press "Run workflow" once more.')
+          open('final/summary.md', 'w').write('\n'.join(rows) + '\n'); print('\n'.join(rows))
+          if os.environ.get('GITHUB_STEP_SUMMARY'): open(os.environ['GITHUB_STEP_SUMMARY'], 'a').write('\n'.join(rows) + '\n')
+          END_OF_FILE
+          python3 collect.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: new_timings
+          path: final
+          retention-days: 90
